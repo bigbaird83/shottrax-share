@@ -138,6 +138,20 @@ describe("POST /v1/leagues/members/handicap", () => {
     expect(handicapRows(setup.league.id)).toEqual([]);
   });
 
+  it("a member blocked either way with the owner gets 404 not_found and writes nothing (the readyMemberRead rule)", async () => {
+    for (const direction of ["owner blocks member", "member blocks owner"]) {
+      const setup = await w.league(2);
+      const [a, b] = setup.people;
+      const key = direction === "owner blocks member" ? `fr:block:${a.ownerId}:${b.ownerId}` : `fr:block:${b.ownerId}:${a.ownerId}`;
+      w.kv.set(key, "1");
+      expect(await setIndex(b, { leagueId: setup.league.id, index: 12.4 }), direction).toMatchObject({ status: 404, json: { error: "not_found" } });
+      expect(handicapRows(setup.league.id), direction).toEqual([]);
+      // Unblocked, the same call succeeds, so the 404 above came from the block.
+      w.kv.delete(key);
+      expect((await setIndex(b, { leagueId: setup.league.id, index: 12.4 })).status, direction).toBe(200);
+    }
+  });
+
   it("GET is 405", async () => {
     const setup = await w.league(1);
     const res = await w.call("/v1/leagues/members/handicap", { method: "GET", friend: setup.people[0].friend });
