@@ -8,8 +8,9 @@ Every call uses the friends `X-Friend-Key`. The caller needs a friend code alrea
 | --- | --- | --- |
 | `POST /v1/shared-games` | `{ gameId?, format, scoring, options?, teams?, players, courseId?, courseName? }` | `{ game }` |
 | `GET /v1/shared-games/invites` | none | `{ invites: [{ gameId, hostName, format, course, courseId?, courseName?, invitedAt }] }` |
-| `GET /v1/shared-games/:gameId` | none | `{ game, scores }` |
+| `GET /v1/shared-games/:gameId` | none | `{ game, scores, pairPick? }` |
 | `POST /v1/shared-games/:gameId/scores` | `{ playerId, hole, strokes, rev, clientWriteId }` | `{ cell }` |
+| `POST /v1/shared-games/:gameId/pairs` | `{ pickedBy, pairs, rev, at }` | `{ pairPick }` |
 | `POST /v1/shared-games/:gameId/invites` | `{ invitees: [{ playerId, friendId, team }], push: { title, body? }, courseId?, courseName? }` | `{ invites: [{ playerId, status }] }` |
 | `POST /v1/shared-games/:gameId/join` | `{ playerId, joinedHole }` | `{ game }` |
 | `POST /v1/shared-games/:gameId/decline` | `{ playerId }` | `{ ok: true }` |
@@ -35,7 +36,7 @@ The standing score for a non-guest is their latest own entry. A suggestion, or a
 
 `cell`: `{ playerId, hole, strokes, rev, enteredBy, source, conflict, history }`. `history` keeps every accepted edit: `{ rev, strokes, enteredBy, source, clientWriteId, at }`. `source` is `own`, `host`, or `suggestion`.
 
-Reads and score writes are only for players on the list. Someone else gets `403` `forbidden` when the game exists and `404` `not_found` when it does not. Neither body includes the card. A block in either direction between the caller and anyone else on the list is `409` `blocked` with no card, for both people. Starting a game whose roster already contains a blocked pair is the same `409`.
+Reads, score writes, and pair-pick writes are only for players on the list. Someone else gets `403` `forbidden` when the game exists and `404` `not_found` when it does not. Neither body includes the card. A block in either direction between the caller and anyone else on the list is `409` `blocked` with no card, for both people. Starting a game whose roster already contains a blocked pair is the same `409`.
 
 The card is one SQLite Durable Object per game (`SharedGame`, binding `SHARED_GAMES`). Nothing from the card is written to `BOARDS`.
 
@@ -70,4 +71,13 @@ Suggestions: any player on the list suggests a fix to another non-guest player's
 
 Accept or keep: only the player the suggestion is for (else `403`). An unknown id is `404`. A closed one is `409` `refused`. `accept` writes the suggestion as the player's own score (`source: "own"`, `clientWriteId` `sug:<id>`) if the cell is still at the rev it was made against; otherwise `409` `stale_rev` with `cell`, and the suggestion stays open. `keep` closes it and leaves the score.
 
-Creates: 30 per IP per hour. Reads: 60 per key and per IP per hour. Score writes and the six routes above share one limit: 240 per key and per IP per hour, so a racing burst can finish.
+Creates: 30 per IP per hour. Reads: 60 per key and per IP per hour. Score writes, pair-pick writes, and the six invite/join/suggestion routes above share one limit: 240 per key and per IP per hour, so a racing burst can finish.
+
+## 2v2 pair pick (for ShotTraxx PR #984)
+
+`POST /v1/shared-games/:gameId/pairs` stores the live 2v2 Per man pair pick so the other phone can read it. Body and answer keys match the app at `9447d695` (`sharedPairPickWriteWire` / `parseStoredPairPick`): `{ pickedBy, pairs: [{ fromId, toId }], rev, at }`. The POST answer is `{ pairPick }` with that same shape (the winning stored value). `GET /v1/shared-games/:gameId` includes `pairPick` only when a pick is stored; when it is absent the card stays `{ game, scores }`, so older clients keep working.
+
+The write is last-writer-wins, not a compare-and-set: higher `rev` wins, then later `at`, then lexicographic `pickedBy` (`null` as `""`). A losing write still answers `200` with the stored winner.
+
+Shape is strict 2v2: exactly two pairs, four distinct ids that are all on the game, unique `fromId`s and `toId`s, `fromId !== toId`. `pickedBy` is `null` or the caller's own member id matching `^[A-Za-z0-9_-]{1,64}$` (the display name `You`, or another player's id, is `400`). `rev` is an integer `0`–`1_000_000`; `at` is a finite number `>= 0`. Unknown fields on the body or on a pair item are `400` `invalid_body`. A caller who is not on the game gets `403` when it exists and `404` when it does not, same as a score write. A block either way between the caller and anyone on the list is `409` `blocked` for both POST and GET, and stores nothing. Pair-pick writes share the score-write limit (240 per key and per IP per hour); over that is `429` `rate_limited`. Storage is one additive `pair_pick` row in the game Durable Object (`CREATE TABLE IF NOT EXISTS` on first open; no wrangler / D1 migration).
+
