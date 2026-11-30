@@ -358,12 +358,15 @@ async function postScore(request, env, cors, gameId) {
  *   → { pairPick }
  *
  * 2v2 only: exactly two pairs, four distinct member ids, unique from and to,
- * fromId !== toId. pickedBy is null or a member id (never the display name
- * "You"). Caller must be on the game. Last-writer-wins: higher rev, then
- * later at, then lexicographic pickedBy (null as ""). The answer is always
- * the winning stored pick, including when the incoming write loses.
- * Shape matches ShotTraxx PR #984 (9447d695) sharedPairPickWriteWire /
- * parseStoredPairPick, with the 2v2 membership checks above.
+ * fromId !== toId. pickedBy is null or the caller's own member id (never
+ * the display name "You", never someone else's id). Caller must be on the
+ * game. Last-writer-wins: higher rev, then later at, then lexicographic
+ * pickedBy (null as ""). The answer is always the winning stored pick,
+ * including when the incoming write loses. Shape matches ShotTraxx PR #984
+ * (9447d695) sharedPairPickWriteWire / parseStoredPairPick, with the 2v2
+ * membership checks above. The app at that head always posts pickedBy as
+ * sharedOwnerId() (recordPairPick / flushPairPickQueue) or does not post
+ * a drawn-null write.
  */
 async function postPairs(request, env, cors, gameId) {
   const ready = await readyCaller(request, env, cors);
@@ -378,6 +381,9 @@ async function postPairs(request, env, cors, gameId) {
   if (access.response) return access.response;
   const memberIds = access.members.players.map((player) => player.playerId);
   if (!pairPickMembersOk(body.pick, memberIds)) return reply(400, { error: "invalid_body" }, cors);
+  if (body.pick.pickedBy != null && body.pick.pickedBy !== ready.caller.ownerId) {
+    return reply(400, { error: "invalid_body" }, cors);
+  }
   const answer = await gameCall(env, gameId, {
     op: "pairs",
     callerId: ready.caller.ownerId,

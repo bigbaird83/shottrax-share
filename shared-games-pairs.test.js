@@ -4,7 +4,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import entry, { FriendGuessLimiter, SharedGame } from "./entry.js";
-import { friendKvKey } from "./friends.js";
+import { friendKvKey, SHARED_GAME_WRITE_LIMIT } from "./friends.js";
 import { WAGER_KEYS, normalizePairPick, pairPickMembersOk, preferPairPick } from "./shared-games.js";
 
 const ORIGIN = "https://shottrax-share.bcbaird.workers.dev";
@@ -144,6 +144,10 @@ describe("shared game 2v2 pair pick (PR #984 contract)", () => {
   function befriend(a, b) {
     kv.set(friendKvKey("friend", `${a.ownerId}:${b.ownerId}`), "1");
     kv.set(friendKvKey("friend", `${b.ownerId}:${a.ownerId}`), "1");
+  }
+
+  function block(a, b) {
+    kv.set(friendKvKey("block", `${a.ownerId}:${b.ownerId}`), "1");
   }
 
   async function fourBall(gameId = "g1") {
@@ -312,12 +316,78 @@ describe("shared game 2v2 pair pick (PR #984 contract)", () => {
         ],
       },
       { ...good, pickedBy: g.outsider.ownerId },
+      // 3 pairs with unique from/to and four distinct members. Kills length < 2 and 1..8.
+      {
+        ...good,
+        pairs: [
+          { fromId: g.host.ownerId, toId: g.b.ownerId },
+          { fromId: g.a.ownerId, toId: g.c.ownerId },
+          { fromId: g.b.ownerId, toId: g.host.ownerId },
+        ],
+      },
+      // Two people swapped. Length is 2, unique from/to, from !== to; kills dropping seen.size !== 4.
+      {
+        ...good,
+        pairs: [
+          { fromId: g.host.ownerId, toId: g.a.ownerId },
+          { fromId: g.a.ownerId, toId: g.host.ownerId },
+        ],
+      },
+      {
+        ...good,
+        pairs: [
+          { fromId: g.host.ownerId, toId: g.b.ownerId, extra: true },
+          { fromId: g.a.ownerId, toId: g.c.ownerId },
+        ],
+      },
+      { ...good, rev: 1_000_001 },
     ];
     for (const body of bads) {
       const res = await postPairs(g, g.host, body);
       expect(res.status, JSON.stringify({ body, res: res.json })).toBe(400);
       expect(res.json).toEqual({ error: "invalid_body" });
     }
+    expect((await getCard(g)).json).not.toHaveProperty("pairPick");
+  });
+
+  it.each([
+    ["A blocks B", (g) => block(g.a, g.b)],
+    ["B blocks A", (g) => block(g.b, g.a)],
+  ])("blocked either way is 409 on POST /pairs and GET (%s)", async (_name, apply) => {
+    const g = await fourBall();
+    apply(g);
+    for (const who of [g.a, g.b]) {
+      const posted = await postPairs(g, who, pickOf(g, { pickedBy: who.ownerId }));
+      expect(posted.status).toBe(409);
+      expect(posted.json).toEqual({ error: "blocked" });
+      const got = await getCard(g, who);
+      expect(got.status).toBe(409);
+      expect(got.json).toEqual({ error: "blocked" });
+    }
+    const witness = await getCard(g, g.host);
+    expect(witness.status).toBe(200);
+    expect(witness.json).not.toHaveProperty("pairPick");
+  });
+
+  it("write rate limit: the next POST after filling keysgwrite is 429", async () => {
+    const g = await fourBall();
+    for (let i = 0; i < SHARED_GAME_WRITE_LIMIT; i += 1) {
+      const res = await postPairs(g, g.host, pickOf(g, { rev: 1, at: 1 + i }));
+      expect(res.status, String(i)).toBe(200);
+    }
+    const limited = await postPairs(g, g.host, pickOf(g, { rev: 2, at: 99_999 }));
+    expect(limited.status).toBe(429);
+    expect(limited.json).toEqual({ error: "rate_limited" });
+    const card = await getCard(g);
+    expect(card.status).toBe(200);
+    expect(card.json.pairPick).toEqual(pickOf(g, { rev: 1, at: SHARED_GAME_WRITE_LIMIT }));
+  });
+
+  it("a member may not attribute the pick to someone else", async () => {
+    const g = await fourBall();
+    const res = await postPairs(g, g.a, pickOf(g, { pickedBy: g.host.ownerId }));
+    expect(res.status).toBe(400);
+    expect(res.json).toEqual({ error: "invalid_body" });
     expect((await getCard(g)).json).not.toHaveProperty("pairPick");
   });
 
