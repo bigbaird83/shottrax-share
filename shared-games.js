@@ -1,8 +1,10 @@
 /**
  * Shared scorecard (SC-2). One SQLite Durable Object per game (SharedGame)
- * holds the roster, every score cell, and the history of every edit.
- * A score write compare-and-sets the expected current rev inside one
- * transaction, so two writes cannot both win the same rev.
+ * holds the roster, every score cell, the history of every edit, and the
+ * optional 2v2 pair pick. A score write compare-and-sets the expected
+ * current rev inside one transaction, so two writes cannot both win the
+ * same rev. A pair-pick write is last-writer-wins (higher rev, then later
+ * at, then lexicographic pickedBy) and returns the winning value.
  *
  * Auth is the friends X-Friend-Key (friends.js readFriendKey / loadCaller).
  * The caller must already have a friend code. Their player id is that ownerId.
@@ -170,6 +172,14 @@ const GAME_SCHEMA = [
     player_id TEXT PRIMARY KEY,
     hole INTEGER
   )`,
+  // Optional 2v2 pair pick (one row). Existing game DOs gain the table on first open.
+  `CREATE TABLE IF NOT EXISTS pair_pick (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    picked_by TEXT,
+    pairs_json TEXT NOT NULL,
+    rev INTEGER NOT NULL,
+    at REAL NOT NULL
+  )`,
 ];
 
 export function isSharedGamePath(pathname) {
@@ -260,6 +270,7 @@ export async function handleSharedGames(request, url, env, cors) {
   if (route.kind === "team") return postTeamName(request, env, cors, route.gameId, route.team);
   if (route.kind === "suggestions") return postSuggestion(request, env, cors, route.gameId);
   if (route.kind === "suggestion") return postSuggestionAction(request, env, cors, route.gameId, route.suggestionId);
+  if (route.kind === "pairs") return postPairs(request, env, cors, route.gameId);
   return postScore(request, env, cors, route.gameId);
 }
 
@@ -276,7 +287,7 @@ function routeOf(pathname) {
     if (!ID_RE.test(parts[0])) return { kind: "bad" };
     return { kind: "game", gameId: parts[0] };
   }
-  if (parts.length === 2 && ["scores", "invites", "join", "decline", "suggestions"].includes(parts[1])) {
+  if (parts.length === 2 && ["scores", "invites", "join", "decline", "suggestions", "pairs"].includes(parts[1])) {
     if (!ID_RE.test(parts[0])) return { kind: "bad" };
     return { kind: parts[1], gameId: parts[0] };
   }
@@ -339,6 +350,107 @@ async function postScore(request, env, cors, gameId) {
     ...score.score,
   });
   return mapScore(answer, cors);
+}
+
+/**
+ * POST /v1/shared-games/:gameId/pairs
+ *   { pickedBy, pairs: [{ fromId, toId }, { fromId, toId }], rev, at }
+ *   → { pairPick }
+ *
+ * 2v2 only: exactly two pairs, four distinct member ids, unique from and to,
+ * fromId !== toId. pickedBy is null or a member id (never the display name
+ * "You"). Caller must be on the game. Last-writer-wins: higher rev, then
+ * later at, then lexicographic pickedBy (null as ""). The answer is always
+ * the winning stored pick, including when the incoming write loses.
+ * Shape matches ShotTraxx PR #984 (9447d695) sharedPairPickWriteWire /
+ * parseStoredPairPick, with the 2v2 membership checks above.
+ */
+async function postPairs(request, env, cors, gameId) {
+  const ready = await readyCaller(request, env, cors);
+  if (ready.response) return ready.response;
+  const limited = await consumeReadLimit(request, env, ready.friendKey, "keysgwrite:", "ipsgwrite:", cors);
+  if (limited) return limited;
+  const parsed = await readJsonObject(request, CREATE_BODY_LIMIT, false);
+  if (parsed.error) return bodyError(parsed, cors);
+  const body = normalizePairPick(stripWagerKeys(parsed.value));
+  if (body.error) return reply(400, { error: "invalid_body" }, cors);
+  const access = await accessGame(ready, env, cors, gameId);
+  if (access.response) return access.response;
+  const memberIds = access.members.players.map((player) => player.playerId);
+  if (!pairPickMembersOk(body.pick, memberIds)) return reply(400, { error: "invalid_body" }, cors);
+  const answer = await gameCall(env, gameId, {
+    op: "pairs",
+    callerId: ready.caller.ownerId,
+    ...body.pick,
+  });
+  return mapPairs(answer, cors);
+}
+
+function mapPairs(answer, cors) {
+  if (answer.ok) return reply(200, { pairPick: answer.pairPick }, cors);
+  if (answer.error === "forbidden") return reply(403, { error: "forbidden" }, cors);
+  if (answer.error === "invalid_body") return reply(400, { error: "invalid_body" }, cors);
+  if (answer.error === "not_found") return reply(404, { error: "not_found" }, cors);
+  return reply(503, { error: "unavailable" }, cors);
+}
+
+/** Higher rev wins, then later `at`, then lexicographic picker id (null as ""). */
+export function preferPairPick(local, remote) {
+  if (!local) return remote;
+  if (!remote) return local;
+  if (remote.rev !== local.rev) return remote.rev > local.rev ? remote : local;
+  if (remote.at !== local.at) return remote.at > local.at ? remote : local;
+  const remoteBy = remote.pickedBy ?? "";
+  const localBy = local.pickedBy ?? "";
+  return remoteBy > localBy ? remote : local;
+}
+
+export function normalizePairPick(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return { error: "invalid_body" };
+  if (unknownFields(body, ["pickedBy", "pairs", "rev", "at"])) return { error: "invalid_body" };
+  if (body.pickedBy != null && (typeof body.pickedBy !== "string" || !ID_RE.test(body.pickedBy) || body.pickedBy === "You")) {
+    return { error: "invalid_body" };
+  }
+  if (!Array.isArray(body.pairs) || body.pairs.length !== 2) return { error: "invalid_body" };
+  if (!Number.isInteger(body.rev) || body.rev < 0 || body.rev > 1_000_000) return { error: "invalid_body" };
+  if (typeof body.at !== "number" || !Number.isFinite(body.at) || body.at < 0) return { error: "invalid_body" };
+  const pairs = [];
+  const seenFrom = new Set();
+  const seenTo = new Set();
+  const seen = new Set();
+  for (const item of body.pairs) {
+    if (!item || typeof item !== "object" || Array.isArray(item) || unknownFields(item, ["fromId", "toId"])) {
+      return { error: "invalid_body" };
+    }
+    if (typeof item.fromId !== "string" || !ID_RE.test(item.fromId)) return { error: "invalid_body" };
+    if (typeof item.toId !== "string" || !ID_RE.test(item.toId)) return { error: "invalid_body" };
+    if (item.fromId === item.toId) return { error: "invalid_body" };
+    if (seenFrom.has(item.fromId) || seenTo.has(item.toId)) return { error: "invalid_body" };
+    seenFrom.add(item.fromId);
+    seenTo.add(item.toId);
+    seen.add(item.fromId);
+    seen.add(item.toId);
+    pairs.push({ fromId: item.fromId, toId: item.toId });
+  }
+  if (seen.size !== 4) return { error: "invalid_body" };
+  return {
+    pick: {
+      pickedBy: body.pickedBy == null ? null : body.pickedBy,
+      pairs,
+      rev: body.rev,
+      at: body.at,
+    },
+  };
+}
+
+/** pickedBy (when set) and every fromId/toId must be on the game roster. */
+export function pairPickMembersOk(pick, memberIds) {
+  const members = new Set(memberIds);
+  if (pick.pickedBy != null && !members.has(pick.pickedBy)) return false;
+  for (const row of pick.pairs) {
+    if (!members.has(row.fromId) || !members.has(row.toId)) return false;
+  }
+  return true;
 }
 
 /**
@@ -765,7 +877,11 @@ async function storeNewGame(ready, env, cors, game) {
 }
 
 function mapRead(answer, cors) {
-  if (answer.ok) return reply(200, { game: answer.game, scores: answer.scores }, cors);
+  if (answer.ok) {
+    const body = { game: answer.game, scores: answer.scores };
+    if (answer.pairPick) body.pairPick = answer.pairPick;
+    return reply(200, body, cors);
+  }
   if (answer.error === "forbidden") return reply(403, { error: "forbidden" }, cors);
   if (answer.error === "not_found") return reply(404, { error: "not_found" }, cors);
   return reply(503, { error: "unavailable" }, cors);
@@ -1146,6 +1262,7 @@ export class SharedGame {
       if (op === "rename") return gameJson(this.ctx.storage.transactionSync(() => this.#rename(body)));
       if (op === "suggest") return gameJson(this.ctx.storage.transactionSync(() => this.#suggest(body)));
       if (op === "resolve") return gameJson(this.ctx.storage.transactionSync(() => this.#resolve(body)));
+      if (op === "pairs") return gameJson(this.ctx.storage.transactionSync(() => this.#pairs(body)));
     } catch {
       return gameJson({ ok: false, error: "unavailable" });
     }
@@ -1263,7 +1380,50 @@ export class SharedGame {
     const row = this.#gameRow();
     if (!row) return { ok: false, error: "not_found" };
     if (!this.#isPlayer(callerId)) return { ok: false, error: "forbidden" };
-    return { ok: true, game: this.#publicGame(row), scores: this.#scores() };
+    const pairPick = this.#pairPick();
+    return { ok: true, game: this.#publicGame(row), scores: this.#scores(), ...(pairPick ? { pairPick } : {}) };
+  }
+
+  #pairPick() {
+    const rows = this.#sql("SELECT picked_by, pairs_json, rev, at FROM pair_pick WHERE id = 1");
+    if (rows.length !== 1) return null;
+    let pairs;
+    try {
+      pairs = JSON.parse(rows[0].pairs_json);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(pairs)) return null;
+    return {
+      pickedBy: rows[0].picked_by ?? null,
+      pairs,
+      rev: Number(rows[0].rev),
+      at: Number(rows[0].at),
+    };
+  }
+
+  #storePairPick(pick) {
+    this.#run(
+      `INSERT OR REPLACE INTO pair_pick (id, picked_by, pairs_json, rev, at)
+       VALUES (1, ?, ?, ?, ?)`,
+      pick.pickedBy,
+      JSON.stringify(pick.pairs),
+      pick.rev,
+      pick.at,
+    );
+  }
+
+  #pairs({ callerId, pickedBy, pairs, rev, at }) {
+    const row = this.#gameRow();
+    if (!row) return { ok: false, error: "not_found" };
+    if (!this.#isPlayer(callerId)) return { ok: false, error: "forbidden" };
+    const incoming = { pickedBy: pickedBy ?? null, pairs, rev, at };
+    const memberIds = this.#sql("SELECT player_id FROM player").map((player) => player.player_id);
+    if (!pairPickMembersOk(incoming, memberIds)) return { ok: false, error: "invalid_body" };
+    const stored = this.#pairPick();
+    const winner = preferPairPick(stored, incoming);
+    if (winner === incoming) this.#storePairPick(incoming);
+    return { ok: true, pairPick: winner };
   }
 
   #score({ callerId, playerId, hole, strokes, rev, clientWriteId, now }) {
