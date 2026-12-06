@@ -1,0 +1,125 @@
+{
+ "states": [
+  "DE",
+  "SD",
+  "ND",
+  "DC",
+  "WY",
+  "NJ",
+  "AZ",
+  "MA",
+  "NY",
+  "CT",
+  "UT",
+  "NV",
+  "NH",
+  "RI",
+  "VT",
+  "ID"
+ ],
+ "raw_ids_by_state": {
+  "DE": 11,
+  "SD": 13,
+  "ND": 12,
+  "DC": 1,
+  "WY": 4,
+  "NJ": 75,
+  "AZ": 95,
+  "MA": 13,
+  "NY": 149,
+  "CT": 7,
+  "UT": 25,
+  "NV": 18,
+  "NH": 11,
+  "RI": 3,
+  "VT": 5,
+  "ID": 28
+ },
+ "courses_written_by_state": {
+  "NJ": 74,
+  "NV": 16,
+  "ND": 12,
+  "NY": 146,
+  "AZ": 93,
+  "DE": 11,
+  "ID": 27,
+  "MA": 13,
+  "NH": 10,
+  "RI": 3,
+  "SD": 13,
+  "UT": 23,
+  "VT": 5,
+  "WY": 3,
+  "DC": 1,
+  "CT": 7
+ },
+ "keys_written_by_state": {
+  "NJ": 222,
+  "NV": 48,
+  "ND": 36,
+  "NY": 438,
+  "AZ": 279,
+  "DE": 33,
+  "ID": 81,
+  "MA": 39,
+  "NH": 30,
+  "RI": 9,
+  "SD": 39,
+  "UT": 69,
+  "VT": 15,
+  "WY": 9,
+  "DC": 3,
+  "CT": 21
+ },
+ "courses_written": 457,
+ "written_by_verdict": {
+  "trim-to-9": 118,
+  "import-ready": 200,
+  "partial": 90,
+  "fill-missing": 49
+ },
+ "skipped_by_reason": {
+  "rejected": 13
+ },
+ "excluded_by_state_reason": {
+  "AZ": {
+   "rejected": 2
+  },
+  "ID": {
+   "rejected": 1
+  },
+  "NH": {
+   "rejected": 1
+  },
+  "NJ": {
+   "rejected": 1
+  },
+  "NV": {
+   "rejected": 2
+  },
+  "NY": {
+   "rejected": 3
+  },
+  "UT": {
+   "rejected": 2
+  },
+  "WY": {
+   "rejected": 1
+  }
+ },
+ "rejected_by_kind": {
+  "validate_2km": 13
+ },
+ "no_tee_included": 13,
+ "checks": {
+  "bulk_keys": 1371,
+  "unique_keys": 1371,
+  "overlap_with_existing_kv": 0,
+  "undo_equals_bulk_keys": true,
+  "undo_overlap_existing": 0,
+  "every_key_golfapi_prefixed": true,
+  "keys_per_id_3": true,
+  "bulk_sha256": "de3d5637d19788f0dc7e6e7397cc3562c37d92acb34f54c5bba318569f0175b9",
+  "undo_sha256": "52588bb4587969cb0d46e7c3971ccc1f6b36a061f4c2c9513d249b7cf41de9d0"
+ }
+}
