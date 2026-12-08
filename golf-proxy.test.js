@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, test } from 'vitest';
 import {
-  DOC_GOLFAPI_ALLOWLIST_ID,
+  GOLFAPI_EXEMPT_KEY_HEADER,
+  GOLFAPI_EXEMPT_KEY_MIN_LENGTH,
   GolfapiCounter,
   buildTerrainGrid,
   golfapiCycleId,
@@ -16,7 +17,11 @@ import {
 } from './golf-proxy.js';
 
 const FEET_PER_METER = 3.280839895013123;
-const DOC = DOC_GOLFAPI_ALLOWLIST_ID;
+/** A plain install id. It carries no privilege. */
+const DOC = 'id_owner_phone_0001';
+/** Test-only value. The real GOLFAPI_EXEMPT_KEY is a Worker secret. */
+const EXEMPT_KEY = 'test-only-exempt-key-0123456789abcdef0123456789abcdef';
+const EXEMPT_HEADER = GOLFAPI_EXEMPT_KEY_HEADER;
 
 class FakeKV {
   constructor() {
@@ -149,7 +154,7 @@ function baseEnv(fake, extra = {}) {
     GOLFAPI_KV: fake.kv,
     TERRAIN_KV: fake.terrain,
     GOLFAPI_COUNTER: fake.counter,
-    GOLFAPI_ALLOWLIST: '',
+    GOLFAPI_EXEMPT_KEY: '',
     TERRAIN_INSTALL_DAILY_CAP: '54',
     GOLFAPI_INSTALL_DAILY_PULLS: '4',
     GOLFAPI_INSTALL_DAILY_CALL_BACKSTOP: '20',
@@ -707,11 +712,11 @@ describe('golf proxy worker', { concurrency: 1 }, () => {
     const fake = installFakes();
     try {
       golfJson(fake, { courses: [{ courseID: 'ex-1', courseName: 'Exempt', country: 'US' }] });
-      const env = baseEnv(fake, { GOLFAPI_ALLOWLIST: DOC });
+      const env = baseEnv(fake, { GOLFAPI_EXEMPT_KEY: EXEMPT_KEY });
       seedCredits(fake, DOC, 20);
       fake.counter.sql.map.set(creditKey(DOC, 'search'), '30');
       const allowed = await proxy('/golfapi/v2.3/courses?name=Exempt&country=US', env, {
-        'X-Install-Id': DOC,
+        'X-Install-Id': DOC, [EXEMPT_HEADER]: EXEMPT_KEY,
         'X-ShotTraxx-Storefront': 'US',
       });
       assert.equal(allowed.status, 200);
@@ -722,7 +727,7 @@ describe('golf proxy worker', { concurrency: 1 }, () => {
         throw new Error('floor must not fetch');
       };
       const floored = await proxy('/golfapi/v2.3/courses?name=Exempt2&country=US', env, {
-        'X-Install-Id': DOC,
+        'X-Install-Id': DOC, [EXEMPT_HEADER]: EXEMPT_KEY,
         'X-ShotTraxx-Storefront': 'US',
       });
       assert.equal(floored.status, 429);
@@ -935,44 +940,397 @@ describe('golf proxy worker', { concurrency: 1 }, () => {
     try {
       golfJson(fake, { courseID: 'anywhere', country: 'JP' });
       const env = baseEnv(fake, {
-        GOLFAPI_ALLOWLIST: `other, ${DOC}`,
+        GOLFAPI_EXEMPT_KEY: EXEMPT_KEY,
         GOLFAPI_DAILY_CAP: '0',
         GOLFAPI_MONTHLY_CAP: '0',
         GOLFAPI_INSTALL_DAILY_PULLS: '0',
         GOLFAPI_INSTALL_DAILY_CALL_BACKSTOP: '0',
       });
       const response = await proxy('/golfapi/v2.3/courses/anywhere?country=JP', env, {
-        'X-Install-Id': DOC,
+        'X-Install-Id': DOC, [EXEMPT_HEADER]: EXEMPT_KEY,
         'X-ShotTraxx-Storefront': 'GBR',
       });
       assert.equal(response.status, 200);
       assert.equal(response.headers.get('X-ShotTraxx-Golfapi-Exempt'), '1');
       assert.equal(fake.calls.length, 1);
       assert.equal(creditPuts(fake.kv).length, 0);
-      assert.equal((await proxy('/golfapi/v2.3/status', env, { 'X-Install-Id': DOC })).status, 200);
+      assert.equal((await proxy('/golfapi/v2.3/status', env, { 'X-Install-Id': DOC, [EXEMPT_HEADER]: EXEMPT_KEY })).status, 200);
     } finally {
       fake.restore();
     }
   });
 
-  test("Doc's install is not exempt until GOLFAPI_ALLOWLIST lists it", async () => {
-    const fake = installFakes();
-    try {
-      const env = baseEnv(fake, { GOLFAPI_ALLOWLIST: '' });
-      const status = await proxy('/golfapi/v2.3/status', env, { 'X-Install-Id': DOC });
+  describe('per-IP limits on new opens (B06)', () => {
+    const IP_A = '203.0.113.9';
+    const IP_B = '198.51.100.77';
+
+    function ipHeaders(install, ip, extra = {}) {
+      return { ...usHeaders(install), 'CF-Connecting-IP': ip, ...extra };
+    }
+    async function open(env, n, install, ip, extra) {
+      return proxy(`/golfapi/v2.3/courses/ip-course-${n}`, env, ipHeaders(install, ip, extra));
+    }
+    function ipKeys(fake) {
+      return [...fake.counter.sql.map.keys()].filter((key) => key.startsWith('golfapi:ip:'));
+    }
+
+    test('rotating install ids from one IP hits 429 ip_day at the IP cap, before the app cap, and reserves nothing', async () => {
+      const fake = installFakes();
+      try {
+        golfJson(fake, usableCourse('c'));
+        const env = baseEnv(fake, { GOLFAPI_IP_DAY: '5', GOLFAPI_DAILY_CAP: '150', GOLFAPI_MONTHLY_CAP: '450' });
+        for (let n = 1; n <= 5; n += 1) {
+          assert.equal((await open(env, n, `id_rot_${n}`, IP_A)).status, 200, `open ${n}`);
+        }
+        const day = counterValue(fake, creditKey('x', 'day'));
+        const month = counterValue(fake, creditKey('x', 'month'));
+        const upstream = fake.calls.length;
+        const refused = await open(env, 6, 'id_rot_6', IP_A);
+        assert.equal(refused.status, 429);
+        const body = await bodyOf(refused);
+        assert.equal(body.error, 'golfapi_limited');
+        assert.equal(body.reason, 'ip_day');
+        assert.ok(Number(refused.headers.get('Retry-After')) >= 1);
+        assert.equal(fake.calls.length, upstream);
+        assert.equal(counterValue(fake, creditKey('x', 'day')), day);
+        assert.equal(counterValue(fake, creditKey('x', 'month')), month);
+        assert.equal(day < 150, true, 'the app-wide cap was not what refused');
+        for (const key of [...fake.counter.sql.map.keys()]) {
+          assert.equal(key.includes('id_rot_6'), false, `${key} was written for the refused install`);
+        }
+        assert.equal(counterValue(fake, ipKeys(fake).find((k) => k.startsWith('golfapi:ip:day:'))), 5);
+      } finally {
+        fake.restore();
+      }
+    });
+
+    test('a different IP is not affected, and the same install on a fresh IP is fine', async () => {
+      const fake = installFakes();
+      try {
+        golfJson(fake, usableCourse('c'));
+        const env = baseEnv(fake, { GOLFAPI_IP_DAY: '2' });
+        assert.equal((await open(env, 1, 'id_a1', IP_A)).status, 200);
+        assert.equal((await open(env, 2, 'id_a2', IP_A)).status, 200);
+        assert.equal((await open(env, 3, 'id_a3', IP_A)).status, 429);
+        assert.equal((await open(env, 4, 'id_b1', IP_B)).status, 200);
+        assert.equal((await open(env, 5, 'id_a3', IP_B)).status, 200);
+      } finally {
+        fake.restore();
+      }
+    });
+
+    test('week and month IP caps refuse with ip_week and ip_month', async () => {
+      for (const [name, reason] of [['GOLFAPI_IP_WEEK', 'ip_week'], ['GOLFAPI_IP_MONTH', 'ip_month']]) {
+        const fake = installFakes();
+        try {
+          golfJson(fake, usableCourse('c'));
+          const env = baseEnv(fake, { [name]: '2' });
+          assert.equal((await open(env, 1, 'id_w1', IP_A)).status, 200);
+          assert.equal((await open(env, 2, 'id_w2', IP_A)).status, 200);
+          const refused = await open(env, 3, 'id_w3', IP_A);
+          assert.equal(refused.status, 429);
+          assert.equal((await bodyOf(refused)).reason, reason);
+          assert.equal(Number(refused.headers.get('Retry-After')) >= 1, true);
+        } finally {
+          fake.restore();
+        }
+      }
+    });
+
+    test('the defaults are the live Worker values: 150 a day, 1050 a week, 4650 a month', async () => {
+      const fake = installFakes();
+      try {
+        golfJson(fake, usableCourse('c'));
+        const env = baseEnv(fake, { GOLFAPI_DAILY_CAP: '5000', GOLFAPI_MONTHLY_CAP: '50000', GOLFAPI_PLAN_MONTHLY: '50000' });
+        const ipDay = (n) => [...fake.counter.sql.map.keys()].find((k) => k.startsWith('golfapi:ip:day:'));
+        for (let n = 1; n <= 3; n += 1) assert.equal((await open(env, n, `id_d${n}`, IP_A)).status, 200);
+        const key = ipDay();
+        fake.counter.sql.map.set(key, '149');
+        assert.equal((await open(env, 4, 'id_d4', IP_A)).status, 200);
+        const refused = await open(env, 5, 'id_d5', IP_A);
+        assert.equal(refused.status, 429);
+        assert.equal((await bodyOf(refused)).reason, 'ip_day');
+        const source = readFileSync(new URL('./golf-proxy.js', import.meta.url), 'utf8');
+        assert.match(source, /DEFAULT_IP_DAY = 150;/);
+        assert.match(source, /DEFAULT_IP_WEEK = 1050;/);
+        assert.match(source, /DEFAULT_IP_MONTH = 4650;/);
+      } finally {
+        fake.restore();
+      }
+    });
+
+    test('the exempt key bypasses the IP limits and does not count against them', async () => {
+      const fake = installFakes();
+      try {
+        golfJson(fake, usableCourse('c'));
+        const env = baseEnv(fake, { GOLFAPI_IP_DAY: '1', GOLFAPI_EXEMPT_KEY: EXEMPT_KEY });
+        assert.equal((await open(env, 1, 'id_e1', IP_A)).status, 200);
+        assert.equal((await open(env, 2, 'id_e2', IP_A)).status, 429);
+        const before = JSON.stringify([...fake.counter.sql.map.entries()].filter(([k]) => k.startsWith('golfapi:ip:')));
+        for (let n = 3; n <= 5; n += 1) {
+          const ok = await open(env, n, `id_e${n}`, IP_A, { [EXEMPT_HEADER]: EXEMPT_KEY });
+          assert.equal(ok.status, 200);
+          assert.equal(ok.headers.get('X-ShotTraxx-Golfapi-Exempt'), '1');
+        }
+        const wrong = await open(env, 6, 'id_e6', IP_A, { [EXEMPT_HEADER]: 'wrong' });
+        assert.equal(wrong.status, 429);
+        assert.equal(JSON.stringify([...fake.counter.sql.map.entries()].filter(([k]) => k.startsWith('golfapi:ip:'))), before);
+      } finally {
+        fake.restore();
+      }
+    });
+
+    test('raw IPs are never stored, a secret salt changes the hash, and an unset salt still limits', async () => {
+      const keysFor = async (salt) => {
+        const fake = installFakes();
+        try {
+          golfJson(fake, usableCourse('c'));
+          const env = baseEnv(fake, { GOLFAPI_IP_DAY: '1', ...(salt ? { GOLFAPI_IP_SALT: salt } : {}) });
+          assert.equal((await open(env, 1, 'id_s1', IP_A)).status, 200);
+          assert.equal((await open(env, 2, 'id_s2', IP_A)).status, 429);
+          const all = JSON.stringify([...fake.counter.sql.map.entries()]) + JSON.stringify(fake.kv.puts);
+          assert.equal(all.includes(IP_A), false);
+          return ipKeys(fake).sort();
+        } finally {
+          fake.restore();
+        }
+      };
+      const unset = await keysFor('');
+      const salted = await keysFor('test-only-salt-0123456789abcdef');
+      assert.equal(unset.length, 3);
+      assert.equal(salted.length, 3);
+      assert.notDeepEqual(unset, salted);
+      assert.match(unset[0], /^golfapi:ip:day:[0-9a-f]{64}:\d{4}-\d{2}-\d{2}$/);
+    });
+
+    test('a missing CF-Connecting-IP is not IP limited, and a failed open gives its IP slot back', async () => {
+      const fake = installFakes();
+      try {
+        golfJson(fake, usableCourse('c'));
+        const env = baseEnv(fake, { GOLFAPI_IP_DAY: '1' });
+        for (let n = 1; n <= 3; n += 1) {
+          assert.equal((await proxy(`/golfapi/v2.3/courses/no-ip-${n}`, env, usHeaders(`id_n${n}`))).status, 200);
+        }
+        assert.deepEqual(ipKeys(fake), []);
+        globalThis.fetch = async () => new Response('{"error":"x"}', { status: 500, headers: { 'Content-Type': 'application/json' } });
+        const failed = await open(env, 20, 'id_f1', IP_B);
+        assert.equal(failed.status >= 500, true);
+        const dayKey = ipKeys(fake).find((k) => k.startsWith('golfapi:ip:day:'));
+        assert.equal(counterValue(fake, dayKey), 0);
+        golfJson(fake, usableCourse('c'));
+        assert.equal((await open(env, 21, 'id_f2', IP_B)).status, 200);
+      } finally {
+        fake.restore();
+      }
+    });
+
+    test('a full refund, then a retry, counts as one new open; the next over the cap is refused', async () => {
+      const fake = installFakes();
+      try {
+        const env = baseEnv(fake, { GOLFAPI_IP_DAY: '2' });
+        globalThis.fetch = async () => new Response('{"error":"x"}', { status: 503, headers: { 'Content-Type': 'application/json' } });
+        const failed = await open(env, 1, 'id_retry', IP_A);
+        assert.equal(failed.status, 503);
+        const dayKey = ipKeys(fake).find((k) => k.startsWith('golfapi:ip:day:'));
+        assert.equal(counterValue(fake, dayKey), 0);
+        assert.equal(
+          [...fake.counter.sql.map.keys()].some((k) => k.startsWith('golfapi:open:id_retry:')),
+          false,
+        );
+        golfJson(fake, usableCourse('c'));
+        assert.equal((await open(env, 1, 'id_retry', IP_A)).status, 200);
+        assert.equal(counterValue(fake, dayKey), 1);
+        assert.equal((await open(env, 2, 'id_r2', IP_A)).status, 200);
+        assert.equal(counterValue(fake, dayKey), 2);
+        const refused = await open(env, 3, 'id_r3', IP_A);
+        assert.equal(refused.status, 429);
+        assert.equal((await bodyOf(refused)).reason, 'ip_day');
+        assert.equal(counterValue(fake, dayKey), 2);
+      } finally {
+        fake.restore();
+      }
+    });
+
+    test('a partial refund keeps the IP slot', async () => {
+      const fake = installFakes();
+      try {
+        golfJson(fake, usableCourse('partial-1'));
+        const env = baseEnv(fake, { GOLFAPI_IP_DAY: '1' });
+        assert.equal(
+          (await proxy('/golfapi/v2.3/courses/partial-1', env, ipHeaders('id_p1', IP_A))).status,
+          200,
+        );
+        const dayKey = ipKeys(fake).find((k) => k.startsWith('golfapi:ip:day:'));
+        assert.equal(counterValue(fake, dayKey), 1);
+        globalThis.fetch = async () => new Response('{"error":"x"}', { status: 500, headers: { 'Content-Type': 'application/json' } });
+        const failed = await proxy('/golfapi/v2.3/coordinates/partial-1', env, ipHeaders('id_p1', IP_A));
+        assert.equal(failed.status >= 500, true);
+        assert.equal(counterValue(fake, dayKey), 1);
+        golfJson(fake, usableCourse('partial-2'));
+        const refused = await proxy('/golfapi/v2.3/courses/partial-2', env, ipHeaders('id_p2', IP_A));
+        assert.equal(refused.status, 429);
+        assert.equal((await bodyOf(refused)).reason, 'ip_day');
+        assert.equal(counterValue(fake, dayKey), 1);
+      } finally {
+        fake.restore();
+      }
+    });
+
+    test('week and month IP counters roll over to a new period', async () => {
+      for (const [kind, capName, reason, previous] of [
+        ['week', 'GOLFAPI_IP_WEEK', 'ip_week', '1999-W01'],
+        ['month', 'GOLFAPI_IP_MONTH', 'ip_month', '1999-01'],
+      ]) {
+        const fake = installFakes();
+        try {
+          golfJson(fake, usableCourse('c'));
+          const env = baseEnv(fake, { [capName]: '1' });
+          assert.equal((await open(env, 1, `id_${kind}_1`, IP_A)).status, 200);
+          const refused = await open(env, 2, `id_${kind}_2`, IP_A);
+          assert.equal(refused.status, 429);
+          assert.equal((await bodyOf(refused)).reason, reason);
+          const key = ipKeys(fake).find((k) => k.startsWith(`golfapi:ip:${kind}:`));
+          assert.ok(key, kind);
+          const moved = key.replace(/:[^:]+$/, `:${previous}`);
+          fake.counter.sql.map.set(moved, fake.counter.sql.map.get(key));
+          fake.counter.sql.map.delete(key);
+          assert.equal((await open(env, 3, `id_${kind}_3`, IP_A)).status, 200);
+          assert.equal(counterValue(fake, moved), 1);
+          assert.equal(counterValue(fake, key), 1);
+        } finally {
+          fake.restore();
+        }
+      }
+    });
+  });
+
+  describe('owner exemption needs the GOLFAPI_EXEMPT_KEY secret', () => {
+    async function expectLimited(fake, env, headers) {
+      const status = await proxy('/golfapi/v2.3/status', env, headers);
       assert.deepEqual(await bodyOf(status), { exempt: false, dailyPulls: 4 });
       globalThis.fetch = async () => {
         throw new Error('must not forward');
       };
       const refused = await proxy('/golfapi/v2.3/courses/c1', env, {
-        'X-Install-Id': DOC,
+        ...headers,
         'X-ShotTraxx-Storefront': 'CAN',
       });
       assert.equal(refused.status, 429);
       assert.match(JSON.stringify(await bodyOf(refused)), /golfapi_limited/);
-    } finally {
-      fake.restore();
+      assert.equal(refused.headers.get('X-ShotTraxx-Golfapi-Exempt'), null);
     }
+
+    test('no key header: normal limits apply, even with the secret set', async () => {
+      const fake = installFakes();
+      try {
+        const env = baseEnv(fake, { GOLFAPI_EXEMPT_KEY: EXEMPT_KEY });
+        await expectLimited(fake, env, { 'X-Install-Id': DOC });
+      } finally {
+        fake.restore();
+      }
+    });
+
+    test('a wrong key, a prefix of the key, or the key plus extra text is not exempt', async () => {
+      const fake = installFakes();
+      try {
+        const env = baseEnv(fake, { GOLFAPI_EXEMPT_KEY: EXEMPT_KEY });
+        for (const bad of ['wrong', EXEMPT_KEY.slice(0, -1), `${EXEMPT_KEY}x`, EXEMPT_KEY.toUpperCase(), DOC]) {
+          const status = await proxy('/golfapi/v2.3/status', env, {
+            'X-Install-Id': DOC,
+            [EXEMPT_HEADER]: bad,
+          });
+          assert.deepEqual(await bodyOf(status), { exempt: false, dailyPulls: 4 }, bad);
+        }
+        await expectLimited(fake, env, { 'X-Install-Id': DOC, [EXEMPT_HEADER]: 'wrong' });
+      } finally {
+        fake.restore();
+      }
+    });
+
+    test('the old install-id allowlist is ignored: the id alone, or the id as the key, exempts nobody', async () => {
+      const fake = installFakes();
+      try {
+        const env = baseEnv(fake, { GOLFAPI_ALLOWLIST: DOC, GOLFAPI_EXEMPT_KEY: EXEMPT_KEY });
+        await expectLimited(fake, env, { 'X-Install-Id': DOC });
+        const asKey = await proxy('/golfapi/v2.3/status', env, { 'X-Install-Id': DOC, [EXEMPT_HEADER]: DOC });
+        assert.deepEqual(await bodyOf(asKey), { exempt: false, dailyPulls: 4 });
+        const noSecret = baseEnv(fake, { GOLFAPI_ALLOWLIST: DOC });
+        const status = await proxy('/golfapi/v2.3/status', noSecret, { 'X-Install-Id': DOC });
+        assert.deepEqual(await bodyOf(status), { exempt: false, dailyPulls: 4 });
+      } finally {
+        fake.restore();
+      }
+    });
+
+    test('an unset, empty, or short secret exempts nobody, even when the header matches', async () => {
+      const fake = installFakes();
+      try {
+        const short = 'k'.repeat(GOLFAPI_EXEMPT_KEY_MIN_LENGTH - 1);
+        for (const [secret, sent] of [[undefined, ''], ['', ''], ['', 'x'], [short, short], [undefined, 'undefined']]) {
+          const env = baseEnv(fake, { GOLFAPI_EXEMPT_KEY: secret });
+          const status = await proxy('/golfapi/v2.3/status', env, {
+            'X-Install-Id': DOC,
+            [EXEMPT_HEADER]: sent,
+          });
+          assert.deepEqual(await bodyOf(status), { exempt: false, dailyPulls: 4 }, `${secret}/${sent}`);
+        }
+      } finally {
+        fake.restore();
+      }
+    });
+
+    test('a 31-character key does not exempt, even when the header matches', async () => {
+      const fake = installFakes();
+      try {
+        const key31 = 'k'.repeat(31);
+        assert.equal(key31.length, GOLFAPI_EXEMPT_KEY_MIN_LENGTH - 1);
+        const env = baseEnv(fake, { GOLFAPI_EXEMPT_KEY: key31 });
+        const status = await proxy('/golfapi/v2.3/status', env, {
+          'X-Install-Id': DOC,
+          [EXEMPT_HEADER]: key31,
+        });
+        assert.deepEqual(await bodyOf(status), { exempt: false, dailyPulls: 4 });
+      } finally {
+        fake.restore();
+      }
+    });
+
+    test('the correct key is exempt, with or without an install id', async () => {
+      const fake = installFakes();
+      try {
+        golfJson(fake, { courseID: 'anywhere', country: 'JP' });
+        const env = baseEnv(fake, {
+          GOLFAPI_EXEMPT_KEY: EXEMPT_KEY,
+          GOLFAPI_DAILY_CAP: '0',
+          GOLFAPI_MONTHLY_CAP: '0',
+          GOLFAPI_INSTALL_DAILY_PULLS: '0',
+        });
+        const status = await proxy('/golfapi/v2.3/status', env, {
+          'X-Install-Id': 'id_some_other_phone',
+          [EXEMPT_HEADER]: EXEMPT_KEY,
+        });
+        assert.deepEqual(await bodyOf(status), { exempt: true, dailyPulls: 0 });
+        const response = await proxy('/golfapi/v2.3/courses/anywhere?country=JP', env, {
+          'X-Install-Id': DOC,
+          [EXEMPT_HEADER]: EXEMPT_KEY,
+          'X-ShotTraxx-Storefront': 'GBR',
+        });
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get('X-ShotTraxx-Golfapi-Exempt'), '1');
+      } finally {
+        fake.restore();
+      }
+    });
+
+    test('no committed install id or secret value is left in the worker files', () => {
+      const oldStyleId = /id_\d{13}_[a-z0-9]{6,}/;
+      for (const file of ['golf-proxy.js', 'entry.js', 'live-shottrax-share.js', 'wrangler.toml']) {
+        const text = readFileSync(new URL(`./${file}`, import.meta.url), 'utf8');
+        assert.doesNotMatch(text, oldStyleId, file);
+      }
+      const source = readFileSync(new URL('./golf-proxy.js', import.meta.url), 'utf8');
+      assert.doesNotMatch(source, /DOC_GOLFAPI_ALLOWLIST_ID|env\.GOLFAPI_ALLOWLIST/);
+    });
   });
 
   test('a present non-US storefront is refused even for country=US and a known US id', async () => {
@@ -1169,8 +1527,8 @@ describe('golf proxy worker', { concurrency: 1 }, () => {
       globalThis.fetch = async () => {
         throw new Error('status must not forward');
       };
-      const env = baseEnv(fake, { GOLFAPI_ALLOWLIST: DOC });
-      const exempt = await proxy('/golfapi/v2.3/status', env, { 'X-Install-Id': DOC, 'X-ShotTraxx-Storefront': 'USA' });
+      const env = baseEnv(fake, { GOLFAPI_EXEMPT_KEY: EXEMPT_KEY });
+      const exempt = await proxy('/golfapi/v2.3/status', env, { 'X-Install-Id': DOC, [EXEMPT_HEADER]: EXEMPT_KEY, 'X-ShotTraxx-Storefront': 'USA' });
       const plain = await proxy('/golfapi/v2.3/status', env, { 'X-Install-Id': 'id_phone', 'X-ShotTraxx-Storefront': 'USA' });
       assert.deepEqual(await bodyOf(exempt), { exempt: true, dailyPulls: 4 });
       assert.deepEqual(await bodyOf(plain), { exempt: false, dailyPulls: 4 });
@@ -1179,7 +1537,7 @@ describe('golf proxy worker', { concurrency: 1 }, () => {
       assert.equal(fake.cache.puts.length, 0);
       assert.equal(fake.kv.puts.length, 0);
       assert.equal(fake.calls.length, 0);
-      await proxy('/golfapi/v2.3/status', env, { 'X-Install-Id': DOC });
+      await proxy('/golfapi/v2.3/status', env, { 'X-Install-Id': DOC, [EXEMPT_HEADER]: EXEMPT_KEY });
       assert.equal(fake.cache.puts.length, 0);
       assert.equal(fake.kv.puts.length, 0);
     } finally {
@@ -1191,9 +1549,9 @@ describe('golf proxy worker', { concurrency: 1 }, () => {
     const fake = installFakes();
     try {
       golfJson(fake, { courseID: 'c1', country: 'US' });
-      const env = baseEnv(fake, { GOLFAPI_ALLOWLIST: DOC });
+      const env = baseEnv(fake, { GOLFAPI_EXEMPT_KEY: EXEMPT_KEY });
       const exempt = await proxy('/golfapi/v2.3/courses/c1', env, {
-        'X-Install-Id': DOC,
+        'X-Install-Id': DOC, [EXEMPT_HEADER]: EXEMPT_KEY,
         'X-ShotTraxx-Storefront': 'USA',
       });
       assert.equal(exempt.headers.get('X-ShotTraxx-Golfapi-Exempt'), '1');
@@ -1264,13 +1622,13 @@ describe('golf proxy worker', { concurrency: 1 }, () => {
         throw new Error('floor must not fetch');
       };
       const env = baseEnv(fake, {
-        GOLFAPI_ALLOWLIST: DOC,
+        GOLFAPI_EXEMPT_KEY: EXEMPT_KEY,
         GOLFAPI_DAILY_CAP: '0',
         GOLFAPI_MONTHLY_CAP: '0',
         GOLFAPI_CREDIT_FLOOR: '50',
       });
       const response = await proxy('/golfapi/v2.3/courses/anywhere', env, {
-        'X-Install-Id': DOC,
+        'X-Install-Id': DOC, [EXEMPT_HEADER]: EXEMPT_KEY,
         'X-ShotTraxx-Storefront': 'GBR',
       });
       assert.equal(response.status, 429);
@@ -2538,12 +2896,12 @@ describe('terrain route', { concurrency: 1 }, () => {
     const fake = installFakes();
     try {
       usgsMock(fake);
-      const env = baseEnv(fake, { GOLFAPI_ALLOWLIST: DOC, TERRAIN_INSTALL_DAILY_CAP: '1' });
+      const env = baseEnv(fake, { GOLFAPI_EXEMPT_KEY: EXEMPT_KEY, TERRAIN_INSTALL_DAILY_CAP: '1' });
       assert.equal((await proxy(`/terrain/v1/pebble/1?${terrainQuery()}`, env, usHeaders('id_a'))).status, 200);
       const blocked = await proxy(`/terrain/v1/pebble/2?${terrainQuery()}`, env, usHeaders('id_a'));
       assert.equal(blocked.status, 429);
       const exempt = await proxy(`/terrain/v1/pebble/2?${terrainQuery()}`, env, {
-        'X-Install-Id': DOC,
+        'X-Install-Id': DOC, [EXEMPT_HEADER]: EXEMPT_KEY,
         'X-ShotTraxx-Storefront': 'GBR',
       });
       assert.equal(exempt.status, 200);
@@ -2904,11 +3262,11 @@ describe('terrain route', { concurrency: 1 }, () => {
       globalThis.fetch = async () => {
         throw new Error('alert route must not call golfapi');
       };
-      const env = baseEnv(fake, { GOLFAPI_ALLOWLIST: DOC, ALERT_EMAIL: box.binding });
+      const env = baseEnv(fake, { GOLFAPI_EXEMPT_KEY: EXEMPT_KEY, ALERT_EMAIL: box.binding });
       assert.equal((await proxy('/admin/alert-test', env, {}, 'POST')).status, 401);
       assert.equal((await proxy('/admin/demand', env, {})).status, 401);
-      assert.equal((await proxy('/admin/alert-test', env, { 'X-Install-Id': DOC }, 'POST')).status, 401);
-      assert.equal((await proxy('/admin/demand', env, { 'X-Install-Id': DOC })).status, 401);
+      assert.equal((await proxy('/admin/alert-test', env, { 'X-Install-Id': DOC, [EXEMPT_HEADER]: EXEMPT_KEY }, 'POST')).status, 401);
+      assert.equal((await proxy('/admin/demand', env, { 'X-Install-Id': DOC, [EXEMPT_HEADER]: EXEMPT_KEY })).status, 401);
       env.ALERT_ADMIN_TOKEN = '   ';
       assert.equal((await proxy('/admin/alert-test', env, { 'X-Admin-Token': DOC }, 'POST')).status, 401);
       assert.equal((await proxy('/admin/demand', env, { 'X-Admin-Token': DOC })).status, 401);

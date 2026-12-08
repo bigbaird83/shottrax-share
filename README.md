@@ -174,11 +174,14 @@ Limits default to 3 lookups per device per UTC day, 10 per ISO week, and 20 per 
 
 `/golfapi/v2.3/*` requires `X-Install-Id` (8–64 characters, `A–Z`, `a–z`, `0–9`, `_`, `-`). The current app id looks like `id_<ms>_<base36>`, for example `id_1790517745797_pfjtwbfa`. A missing or invalid id is `401` `{ "error": "install_id_required" }`. That response does not call upstream and does not write a device bucket, an IP bucket, a set, or the queue. The only write is `blocked.install_id_required` on that UTC day's stats. The 08:00 UTC cron is not an HTTP request and does not read the header. With a valid id, the Worker also limits `CF-Connecting-IP`. IPs are stored only as a SHA-256 with a fixed prefix. Both limits apply, because the install id can be spoofed.
 
-Install ids in `GOLFAPI_ALLOWLIST` (comma-separated) skip the device limits, the IP limits, the search cap, and the global daily cap. Their lookups are not added to the global count or the IP counters. They are counted separately (`allowlistedLookups`). The balance floor still applies. Set this as a Worker secret so it is not in git and a deploy does not wipe it:
+The owner exemption is a key, not an install id. A request that sends `X-ShotTraxx-Exempt-Key` equal to the Worker secret `GOLFAPI_EXEMPT_KEY` (32 or more characters; unset or shorter exempts nobody) skips the device limits, the per-IP limits, the search cap, and the app-wide caps. The balance floor still applies. The key is compared in constant time. Set it as a Worker secret so it is not in git and a deploy does not wipe it:
 
 ```
-wrangler secret put GOLFAPI_ALLOWLIST
+wrangler secret put GOLFAPI_EXEMPT_KEY
+wrangler secret put GOLFAPI_IP_SALT
 ```
+
+`entry.js` sends every `/golfapi/*` request to `golf-proxy.js`, which no longer reads `GOLFAPI_ALLOWLIST`. The allowlist code left in `live-shottrax-share.js` is not reachable through `entry.js`. Delete the old `GOLFAPI_ALLOWLIST` secret. New opens also count against the caller's IP, hashed with `GOLFAPI_IP_SALT` (raw IPs are never stored), at 150 per day, 1050 per week and 4650 per month (`GOLFAPI_IP_DAY`, `GOLFAPI_IP_WEEK`, `GOLFAPI_IP_MONTH`).
 
 Over a limit the response is `429` `{ "error": "golfapi_limited", "reason": "device_day", "queued": true, "retryAfterSec": ... }` plus `Retry-After`. The app already treats a non-2xx as "use free and GCA data," so the course still opens. Course ids are queued as `gqueue:{id}`. A search that is limited is queued as `gqueue:q:{hash}` (one row per normalized query; the first query string is the one that is replayed). A cron at 08:00 UTC runs the queue while the global cap and the balance floor allow it. A course row fetches `courses/{id}` and `coordinates/{id}` into `gapi:`. A search row runs the search, stores it for 30 days, and fetches course plus coordinates only when exactly one result's normalized name equals the query. Otherwise it stores just the search. The next open is free, and the app writes its combined paint into the shared paint cache. Errors stay queued and stop after 5 attempts.
 
