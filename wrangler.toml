@@ -88,3 +88,8 @@ ALERT_TO = "shottraxx@gmail.com"
 ALERT_FROM = "alerts@shottraxx.com"
 TERRAIN_INSTALL_DAILY_CAP = "54"
 TERRAIN_MAX_GRID_POINTS = "6000"
+
+# Secrets (names only, never commit values): COURSE_CARD_WRITE_KEY (32+ characters)
+# gates PUT /course-card/v1/{id}; unset means every PUT is 503. Optional vars (defaults
+# in course-card.js): COURSE_CARD_PUTS_PER_COURSE_HOUR = 6, COURSE_CARD_PUTS_PER_HOUR = 120.
+# The KV counters are best-effort (read then write, not atomic). The write key is the gate.

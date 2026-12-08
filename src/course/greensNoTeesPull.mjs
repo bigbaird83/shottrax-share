@@ -43,7 +43,6 @@ export const PAR_LENGTH_YARDS = Object.freeze({
 export const SCORECARD_TOLERANCE = 0.15;
 export const OUTLINE_BUFFER_M = 30;
 export const NEIGHBOR_GAP_M = 600;
-export const MAX_CARD_HOLES = 36;
 const METERS_PER_YARD = 0.9144;
 
 export function golfApiCreditsForPull({ fromSharedCard = false, knownCourseId = false } = {}) {
@@ -249,17 +248,29 @@ function distanceToSegmentM(point, a, b) {
  * A neighbor gap flags the card and still publishes. Bundled, hand-pinned, and
  * guarded courses are refused (hash-OK stays on the committed file).
  */
-export function liveCardPublishVerdict(card) {
-  const holes = [...(card?.holes ?? [])].sort((a, b) => a.hole - b.hole);
-  const count = card?.count ?? (holes.length > 0 ? Math.max(...holes.map((hole) => hole.hole)) : 0);
-  if (Number(count) > MAX_CARD_HOLES) {
-    return { ok: false, reason: 'bad_count', fails: [], flags: [] };
-  }
+export function liveCardPublishVerdict(card, { requireOutline = false } = {}) {
   if (!card || card.bundled || card.handPinned || card.guarded) {
     return { ok: false, reason: 'hash-ok', fails: [], flags: [] };
   }
   if (card.blocklisted || card.sisterCourse) {
     return { ok: false, reason: 'wrong-course', fails: [{ reason: 'wrong-course' }], flags: [] };
+  }
+  const holes = [...(card.holes ?? [])].sort((a, b) => a.hole - b.hole);
+  // Bound count before the hole loop. A huge count (1e9) would otherwise OOM.
+  if (card.count != null && (!Number.isInteger(card.count) || card.count < 1 || card.count > MAX_CARD_HOLES)) {
+    return { ok: false, reason: 'bad_count', fails: [], flags: [] };
+  }
+  const count = card.count ?? (holes.length > 0 ? Math.max(...holes.map((hole) => hole.hole)) : 0);
+  // An empty card (no holes, or a hole count under 1) is never published.
+  if (holes.length === 0 || !Number.isFinite(count) || count < 1) {
+    return { ok: false, reason: 'empty-card', fails: [{ reason: 'empty-card' }], flags: [] };
+  }
+  if (!Number.isInteger(count) || count > MAX_CARD_HOLES) {
+    return { ok: false, reason: 'bad_count', fails: [], flags: [] };
+  }
+  // The outline is what keeps a tee or green from landing on another course.
+  if (requireOutline && !(Array.isArray(card.outline) && card.outline.length >= 3)) {
+    return { ok: false, reason: 'no-outline', fails: [{ reason: 'no-outline' }], flags: [] };
   }
   const fails = [];
   const flags = [];
@@ -401,7 +412,10 @@ async function runGreensNoTeesPullOnce(args) {
     : [];
   const ready = cardReady(holes, count);
   if (ready && !failed) {
-    const verdict = liveCardPublishVerdict({ ...args.check, holes, count, bundled: false, handPinned: false, guarded: false });
+    const verdict = liveCardPublishVerdict(
+      { ...args.check, holes, count, bundled: false, handPinned: false, guarded: false },
+      { requireOutline: args.requireOutline === true },
+    );
     if (!verdict.ok) {
       return {
         ok: false,
@@ -454,23 +468,58 @@ async function runGreensNoTeesPullOnce(args) {
   };
 }
 
-export function appendCardVersion(store, id, version) {
+/** A card is at most 18 holes twice over. Verdict and PUT both refuse a larger count. */
+export const MAX_CARD_HOLES = 36;
+
+/** Newest versions kept per course. Older ones are dropped, never the reverted-to one. */
+export const MAX_CARD_VERSIONS = 10;
+
+/** Next version number for a row. It only grows, so a trimmed row never reuses an id. */
+export function nextCardVersionSeq(row) {
+  return Math.max(Number(row?.lastSeq) || 0, row?.versions?.length ?? 0) + 1;
+}
+
+export function appendCardVersion(store, id, version, maxVersions = MAX_CARD_VERSIONS) {
   const key = String(id);
   const row = store.get(key) ?? { flag: 'live', versions: [] };
+  // A reverted card is held: nothing is appended until the revert is released.
+  if (row.flag === 'revert') throw new Error('card is reverted');
+  row.lastSeq = nextCardVersionSeq(row);
   row.versions.push(version);
+  const cap = Math.max(2, Math.floor(maxVersions) || MAX_CARD_VERSIONS);
+  while (row.versions.length > cap) {
+    const drop = row.versions.findIndex((entry) => entry?.id == null || entry.id !== row.pinned);
+    row.versions.splice(drop, 1);
+  }
+  if (Array.isArray(row.rejected)) {
+    const kept = new Set(row.versions.map((entry) => entry?.id));
+    row.rejected = row.rejected.filter((vid) => kept.has(vid));
+  }
   store.set(key, row);
   return row;
 }
 
-/** `hidden` serves "Not mapped yet". `revert` serves the previous published card. */
+function servedVersions(row) {
+  const rejected = new Set(Array.isArray(row.rejected) ? row.rejected : []);
+  const live = row.versions.filter((entry) => entry?.id == null || !rejected.has(entry.id));
+  return live.length > 0 ? live : row.versions;
+}
+
+/**
+ * `hidden` serves "Not mapped yet". `revert` serves the version pinned when the
+ * revert was set, even after later publishes. `live` serves the newest version
+ * that was not rejected by a revert.
+ */
 export function readServedCard(row) {
   if (!row || !Array.isArray(row.versions) || row.versions.length === 0) return null;
   if (row.flag === 'hidden') return { mapped: false, message: 'Not mapped yet', card: null };
   if (row.flag === 'revert') {
-    const index = Math.max(0, row.versions.length - 2);
-    return { mapped: true, message: null, card: row.versions[index], reverted: row.versions.length > 1 };
+    const pinned = row.pinned == null ? null : row.versions.find((entry) => entry?.id === row.pinned);
+    const card = pinned ?? row.versions[Math.max(0, row.versions.length - 2)];
+    return { mapped: true, message: null, card, reverted: row.versions.length > 1 };
   }
-  return { mapped: true, message: null, card: row.versions[row.versions.length - 1], reverted: false };
+  const live = servedVersions(row);
+  return { mapped: true, message: null, card: live[live.length - 1], reverted: false };
 }
 
 export function setCardFlag(store, id, flag) {
@@ -480,6 +529,17 @@ export function setCardFlag(store, id, flag) {
   const key = String(id);
   const row = store.get(key);
   if (!row) return null;
+  if (flag === 'revert' && !(row.flag === 'revert' && row.pinned != null)) {
+    // Pin the version before the newest served one, and reject the ones after it,
+    // so a later publish cannot shift what a revert serves.
+    const live = servedVersions(row);
+    const target = live.length > 1 ? live[live.length - 2] : live[0];
+    if (target?.id != null) {
+      const at = row.versions.indexOf(target);
+      row.pinned = target.id;
+      row.rejected = row.versions.slice(at + 1).map((entry) => entry?.id).filter((vid) => vid != null);
+    }
+  }
   row.flag = flag;
   store.set(key, row);
   return readServedCard(row);
