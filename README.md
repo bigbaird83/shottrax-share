@@ -282,3 +282,15 @@ curl -D - "https://shottrax-share.bcbaird.workers.dev/osm/v1/overlay?courseId=14
 Expect `200`, the same golf features, and `X-Overlay-Cache: HIT-NEAR`. A request for that second pin before the location key exists misses the old course-id entry and has to fetch.
 
 `npm test` runs the worker tests (mocked fetch, KV, and cache). It does not deploy.
+
+## Course-card writes
+
+`PUT /course-card/v1/{id}` needs the Worker secret `COURSE_CARD_WRITE_KEY` (32+ characters) in the `X-Course-Card-Key` header, compared in constant time. If the secret is unset or short, every PUT is `503` `writes_disabled`. A missing or wrong key is `401`. `GET` stays open. Set the secret on the Worker (do not commit it):
+
+```bash
+wrangler secret put COURSE_CARD_WRITE_KEY
+```
+
+An authenticated PUT is also limited to 6 per course per hour and 120 per hour overall (optional vars `COURSE_CARD_PUTS_PER_COURSE_HOUR` and `COURSE_CARD_PUTS_PER_HOUR`; `429`). That cap is KV read-then-write, so it is best-effort and not atomic. The write key is the real gate. A card needs `count` omitted or an integer 1 to 36 (`400` `bad_count`), at least one hole (`422` `empty-card`), and an outline of 3+ points (`422` `no-outline`). The body is capped at 64 KB (`413`), a card at 36 holes, and 10 versions are kept per course. A `revert` pins the version it served; a PUT while reverted is `409` `reverted` until `POST .../flag {"flag":"live"}`. `scripts/course-card-put.mjs` publishes a card, reading the key only from the `COURSE_CARD_WRITE_KEY` environment variable and never printing it.
+
+Every `/admin/*` path (including `/%61dmin`, `//admin`, `/ADMIN`) goes to the golf module, and an unknown one is `404`. `/admin%2F` and `/admin%00` are `400` `bad_key`. None of them can reach the public board route.

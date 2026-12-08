@@ -1648,6 +1648,9 @@ function terrainResponse(blob) {
   });
 }
 
+/** Longest course key accepted on /terrain. */
+const MAX_TERRAIN_COURSE_KEY_LENGTH = 128;
+
 async function handleTerrain(request, url, env) {
   if (request.method !== 'GET') return json(405, { error: 'method_not_allowed' });
   const install = installIdOf(request);
@@ -1656,9 +1659,16 @@ async function handleTerrain(request, url, env) {
   const path = url.pathname.replace(/\/+$/, '');
   const match = /^\/terrain\/v1\/([^/]+)\/([^/]+)$/.exec(path);
   if (!match) return json(404, { error: 'unknown_route' });
-  const courseKey = decodeURIComponent(match[1]);
+  let courseKey = '';
+  try {
+    courseKey = decodeURIComponent(match[1]);
+  } catch {
+    return json(400, { error: 'bad_course' });
+  }
   const hole = Number(match[2]);
-  if (!courseKey || courseKey === '.' || courseKey === '..') return json(400, { error: 'bad_course' });
+  if (!courseKey || courseKey.length > MAX_TERRAIN_COURSE_KEY_LENGTH || courseKey === '.' || courseKey === '..') {
+    return json(400, { error: 'bad_course' });
+  }
   if (!Number.isInteger(hole) || hole < 1 || hole > 18) return json(400, { error: 'bad_hole' });
 
   const pins = pinsFromUrl(url);

@@ -23,17 +23,75 @@ function friendCors() {
   };
 }
 
+// Every /admin/* path belongs to the golf module (alert-test, demand, pulls,
+// stockpile, greens-no-tees-digest). The live share script has no /admin routes,
+// and a path that fell through would hit the public board route (a PUT could
+// write a board key named "admin").
+// The board route takes the first segment after stripping leading slashes and
+// decoding (live-shottrax-share.js). Match that, and also fully decode so
+// /%61dmin, //admin/pulls, /ADMIN, and /%2561dmin are caught. A malformed %
+// is a 400, never a throw.
+function isAdminPath(p) {
+  return p === "/admin" || p.startsWith("/admin/");
+}
+
+function firstBoardSegment(pathname) {
+  return pathname.replace(/^\/+/, "").split("/")[0] || "";
+}
+
+function decodePathSegment(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+function fullyDecodeSegment(raw) {
+  let value = raw;
+  for (let i = 0; i < 8; i += 1) {
+    const next = decodePathSegment(value);
+    if (next == null) return null;
+    if (next === value) return value;
+    value = next;
+  }
+  return value;
+}
+
+function hasEncodedSeparatorAfterAdmin(decoded) {
+  const cut = decoded.search(/[\/\0]/);
+  return cut >= 0 && decoded.slice(0, cut).toLowerCase() === "admin";
+}
+
+/** true, false, or "bad" (malformed %, or "admin" followed by an encoded / or NUL). */
+function isAdminBoardKey(pathname) {
+  const raw = firstBoardSegment(pathname);
+  const once = decodePathSegment(raw);
+  const full = fullyDecodeSegment(raw);
+  if (once == null || full == null) return "bad";
+  // An encoded slash (%2F) or NUL (%00) inside the first segment decodes to
+  // "admin/", "admin/pulls" or "admin\0", which the board route would store
+  // as a public board key. Those are a 400 here, like a malformed %.
+  if (hasEncodedSeparatorAfterAdmin(once) || hasEncodedSeparatorAfterAdmin(full)) return "bad";
+  return once.toLowerCase() === "admin" || full.toLowerCase() === "admin";
+}
+
+function adminJson(status, body, pathname) {
+  return withLiveCors(
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+    }),
+    pathname,
+  );
+}
+
 function isPrPath(p) {
   return (
     p.startsWith("/golfapi/") ||
     p.startsWith("/terrain/") ||
-    p === "/admin/alert-test" ||
-    p === "/admin/demand" ||
-    p === "/admin/stockpile" ||
-    p === "/admin/pulls" ||
-    p === "/admin/pulls/" ||
-    p.startsWith("/course-card/") ||
-    p === "/admin/greens-no-tees-digest"
+    isAdminPath(p) ||
+    p.startsWith("/course-card/")
   );
 }
 
@@ -181,9 +239,18 @@ export default {
     if (request.method !== "OPTIONS" && isCourseCorrectionsPath(pathname)) {
       return withLiveCors(handleCourseCorrections(request), pathname);
     }
-    if (request.method !== "OPTIONS" && isPrPath(pathname)) {
-      const res = await handleGolfProxy(request, env, ctx);
-      if (res) return withLiveCors(res, pathname);
+    if (request.method !== "OPTIONS") {
+      const adminKey = isAdminBoardKey(pathname);
+      if (adminKey === "bad") return adminJson(400, { error: "bad_key" }, pathname);
+      if (isPrPath(pathname) || adminKey === true) {
+        const res = await handleGolfProxy(request, env, ctx);
+        if (res) return withLiveCors(res, pathname);
+        // An unknown /admin/* path (including encodings of "admin") is a 404
+        // here, never a board read or write.
+        if (isAdminPath(pathname) || adminKey === true) {
+          return adminJson(404, { error: "unknown_route" }, pathname);
+        }
+      }
     }
     return live.fetch(request, env, ctx);
   },

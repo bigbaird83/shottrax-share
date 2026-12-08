@@ -718,9 +718,149 @@ describe('shottrax-share deploy wrapper', { concurrency: 1 }, () => {
     }
   });
 
+  test('B34: every /admin/* route reaches the module through the entry, never the board route', async () => {
+    const recorder = installFetchRecorder();
+    const boards = new FakeKV();
+    const { env } = baseEnv({ BOARDS: boards, ALERT_ADMIN_TOKEN: 'mock-admin-token' });
+    const admin = { 'X-Admin-Token': 'mock-admin-token' };
+    // [path, method the handler accepts]
+    const routes = [
+      ['/admin/alert-test', 'POST'],
+      ['/admin/demand', 'GET'],
+      ['/admin/pulls', 'GET'],
+      ['/admin/stockpile', 'GET'],
+      ['/admin/greens-no-tees-digest', 'GET'],
+    ];
+    try {
+      for (const [path, method] of routes) {
+        const denied = await entryFetch(path, env, { method });
+        assert.equal(denied.status, 401, `${method} ${path} without a token`);
+        assert.deepEqual(await denied.json(), { error: 'unauthorized' }, path);
+        const wrong = await entryFetch(path, env, { method, headers: { 'X-Admin-Token': 'nope' } });
+        assert.equal(wrong.status, 401, `${method} ${path} with a wrong token`);
+        const trailing = await entryFetch(`${path}/`, env, { method });
+        assert.equal(trailing.status, 401, `${method} ${path}/ without a token`);
+        // A PUT or POST of a board-style body is refused by the module and never stored.
+        const put = await entryFetch(path, env, { method: 'PUT', headers: admin, body: '{"holes":[]}' });
+        assert.equal(put.status, 405, `PUT ${path}`);
+        assert.equal(put.headers.get('access-control-allow-origin'), '*', path);
+      }
+      for (const path of ['/admin/pulls', '/admin/demand', '/admin/greens-no-tees-digest']) {
+        const ok = await entryFetch(path, env, { headers: admin });
+        assert.equal(ok.status, 200, `GET ${path} with the token`);
+      }
+      // An /admin path the module does not know is a 404 here, not a board read or write.
+      for (const method of ['GET', 'PUT', 'POST']) {
+        const unknown = await entryFetch('/admin/nope', env, { method, headers: admin, body: method === 'GET' ? undefined : '{"x":1}' });
+        assert.equal(unknown.status, 404, `${method} /admin/nope`);
+        assert.deepEqual(await unknown.json(), { error: 'unknown_route' });
+      }
+      assert.equal((await entryFetch('/admin', env)).status, 404);
+      assert.equal(boards.puts.length, 0, 'no board key was written');
+      assert.equal([...boards.store.keys()].some((key) => key.toLowerCase().startsWith('admin')), false);
+      assert.equal(boards.gets.some((key) => key.toLowerCase().startsWith('admin')), false, 'no board key was read');
+    } finally {
+      recorder.restore();
+    }
+  });
+
+  test('B34: encoded or doubled-slash /admin paths never reach the board handler', async () => {
+    const recorder = installFetchRecorder();
+    const boards = new FakeKV();
+    const { env } = baseEnv({ BOARDS: boards, ALERT_ADMIN_TOKEN: 'mock-admin-token' });
+    const body = '{"holes":[]}';
+    const paths = ['/%61dmin/pulls', '//admin/pulls', '/%61dmin', '/ADMIN', '/%2561dmin', '/ADMIN/pulls', '//admin'];
+    try {
+      for (const path of paths) {
+        for (const method of ['GET', 'PUT']) {
+          const res = await entryFetch(path, env, { method, body: method === 'PUT' ? body : undefined });
+          assert.notEqual(res.status, 200, `${method} ${path}`);
+          assert.ok([400, 401, 404, 405].includes(res.status), `${method} ${path} -> ${res.status}`);
+        }
+      }
+      assert.equal(boards.puts.length, 0, 'no board key was written');
+      assert.equal(boards.gets.length, 0, 'no board key was read');
+      assert.equal([...boards.store.keys()].some((key) => key.toLowerCase() === 'admin' || key.toLowerCase().startsWith('admin')), false);
+    } finally {
+      recorder.restore();
+    }
+  });
+
+  test('encoded slash or NUL after admin in the first segment is a 400 and never a board key', async () => {
+    const recorder = installFetchRecorder();
+    const boards = new FakeKV();
+    const { env } = baseEnv({ BOARDS: boards, ALERT_ADMIN_TOKEN: 'mock-admin-token' });
+    const admin = { 'X-Admin-Token': 'mock-admin-token' };
+    const body = '{"holes":[]}';
+    // [path, method, status, parsed JSON body] for the real /admin/* routes, as on main.
+    const unchanged = [
+      ['/admin', 'GET', 404, { error: 'unknown_route' }],
+      ['/admin/', 'GET', 404, { error: 'unknown_route' }],
+      ['/admin/pulls', 'GET', 401, { error: 'unauthorized' }],
+      ['/admin/pulls', 'PUT', 405, { error: 'method_not_allowed' }],
+      ['/admin/demand', 'GET', 401, { error: 'unauthorized' }],
+      ['/admin/nope', 'GET', 404, { error: 'unknown_route' }],
+    ];
+    try {
+      for (const path of ['/admin%2F', '/admin%2f', '/admin%2Fpulls', '/admin%00', '/ADMIN%2F', '/ADMIN%00', '/%61dmin%2F', '//admin%2F', '/admin%252F', '/admin%2500']) {
+        for (const method of ['GET', 'PUT']) {
+          const res = await entryFetch(path, env, { method, body: method === 'PUT' ? body : undefined });
+          assert.equal(res.status, 400, `${method} ${path}`);
+          assert.deepEqual(await res.json(), { error: 'bad_key' }, `${method} ${path}`);
+          assert.equal(res.headers.get('access-control-allow-origin'), '*', `${method} ${path} CORS`);
+        }
+      }
+      assert.equal(boards.puts.length, 0, 'no board key was written');
+      assert.equal(boards.gets.length, 0, 'no board key was read');
+      assert.equal(boards.store.size, 0, 'no board key was stored');
+
+      for (const [path, method, status, json] of unchanged) {
+        const res = await entryFetch(path, env, { method, body: method === 'PUT' ? body : undefined });
+        assert.equal(res.status, status, `${method} ${path}`);
+        assert.deepEqual(await res.json(), json, `${method} ${path}`);
+      }
+      for (const path of ['/admin/pulls', '/admin/demand']) {
+        assert.equal((await entryFetch(path, env, { headers: admin })).status, 200, `GET ${path} with the token`);
+      }
+      // Normal boards, including ones whose name starts with "admin" or holds an encoded slash.
+      for (const [path, key] of [['/BOARD01', 'BOARD01'], ['/badminton', 'badminton'], ['/administrator%2Fx', 'administrator/x'], ['/x%2Fy', 'x/y']]) {
+        const put = await entryFetch(path, env, { method: 'PUT', body });
+        assert.equal(put.status, 200, `PUT ${path}`);
+        assert.equal(boards.puts.at(-1)?.key, key, `PUT ${path} board key`);
+        const get = await entryFetch(path, env);
+        assert.equal(get.status, 200, `GET ${path}`);
+        assert.equal(boards.gets.at(-1), key, `GET ${path} board key`);
+      }
+      assert.equal([...boards.store.keys()].some((key) => /^admin[/\0]/i.test(key)), false);
+    } finally {
+      recorder.restore();
+    }
+  });
+
+  test('B33: a malformed % or an over-long id is a 400 with the live CORS headers, not a thrown error', async () => {
+    const recorder = installFetchRecorder();
+    const { env } = baseEnv();
+    try {
+      const paths = [
+        ['/course-card/v1/%E0', 'GET'],
+        ['/course-card/v1/%E0/flag', 'POST'],
+        [`/course-card/v1/${'a'.repeat(65)}`, 'GET'],
+        ['/terrain/v1/%E0/1', 'GET'],
+      ];
+      for (const [path, method] of paths) {
+        const res = await entryFetch(path, env, { method, headers: { 'X-Install-Id': 'id_phone', 'X-ShotTraxx-Storefront': 'US' } });
+        assert.equal(res.status, 400, path);
+        assert.equal(res.headers.get('access-control-allow-origin'), '*', path);
+      }
+    } finally {
+      recorder.restore();
+    }
+  });
+
   test('course-card route stores a fixture course and the digest requires the admin key', async () => {
     resetCourseCardInflightForTests();
-    const { env } = baseEnv({ ALERT_ADMIN_TOKEN: 'test-admin-key' });
+    const writeKey = 'fixture-write-key-0123456789abcdef0123456789';
+    const { env } = baseEnv({ ALERT_ADMIN_TOKEN: 'test-admin-key', COURSE_CARD_WRITE_KEY: writeKey });
     const card = {
       source: 'golfapi',
       count: 1,
@@ -740,9 +880,15 @@ describe('shottrax-share deploy wrapper', { concurrency: 1 }, () => {
         [35.53, -92.05],
       ],
     };
-    const put = await entryFetch('/course-card/v1/fixture-course', env, {
+    const noKey = await entryFetch('/course-card/v1/fixture-course', env, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(card),
+    });
+    assert.equal(noKey.status, 401);
+    const put = await entryFetch('/course-card/v1/fixture-course', env, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Course-Card-Key': writeKey },
       body: JSON.stringify(card),
     });
     assert.equal(put.status, 200);

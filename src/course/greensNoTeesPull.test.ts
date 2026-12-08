@@ -8,6 +8,8 @@ import {
   CREDIT_FLOOR,
   GOLFER_LIVE_DAILY_CREDIT_CAP,
   GOLFAPI_PULL_ENDPOINTS,
+  MAX_CARD_HOLES,
+  MAX_CARD_VERSIONS,
   PHONE_PULLS_PER_DAY,
   appendCardVersion,
   buildDailyDigest,
@@ -18,6 +20,7 @@ import {
   liveCardPublishVerdict,
   livePullBlockedByCap,
   mergeMissingHoles,
+  nextCardVersionSeq,
   readServedCard,
   resetGreensNoTeesPullsForTests,
   runGreensNoTeesPull,
@@ -455,4 +458,58 @@ test('merge does not invent a tee when the next source has none', () => {
   assert.deepEqual(merged[0]?.green, kept[0]?.green);
   assert.deepEqual(holeNumbersForTeeFill(merged, 1), [1]);
   assert.deepEqual(holeNumbersForTeeFill([mockHole(1, MOCK_TEE)], 1), []);
+});
+
+test('B25: an empty card is never published, and an outline can be required', () => {
+  const outline = [
+    [35.5, -92.1],
+    [35.5, -91.9],
+    [35.55, -91.9],
+    [35.55, -92.1],
+  ];
+  for (const card of [{ holes: [], count: 1 }, {}]) {
+    assert.equal(liveCardPublishVerdict(card, { requireOutline: true }).reason, 'empty-card');
+    assert.equal(liveCardPublishVerdict(card).reason, 'empty-card');
+  }
+  for (const count of [0, 1e9, -1, 1.5, '36', 37] as const) {
+    assert.equal(liveCardPublishVerdict({ holes: [mockHole(1, MOCK_TEE)], count: count as never }).reason, 'bad_count', String(count));
+  }
+  const started = Date.now();
+  assert.equal(liveCardPublishVerdict({ holes: [mockHole(1, MOCK_TEE)], count: 1e9 }).reason, 'bad_count');
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(liveCardPublishVerdict({ holes: [mockHole(1, MOCK_TEE)], count: 18 }).reason, 'missing-tee');
+  assert.equal(MAX_CARD_HOLES, 36);
+  const card = { holes: [mockHole(1, MOCK_TEE)], count: 1 };
+  assert.equal(liveCardPublishVerdict(card).ok, true);
+  assert.equal(liveCardPublishVerdict(card, { requireOutline: true }).reason, 'no-outline');
+  assert.equal(liveCardPublishVerdict({ ...card, outline: outline.slice(0, 2) }, { requireOutline: true }).reason, 'no-outline');
+  assert.equal(liveCardPublishVerdict({ ...card, outline }, { requireOutline: true }).ok, true);
+});
+
+test('B25: only the newest versions are kept, ids keep counting, and a reverted card is held', () => {
+  const store = new Map();
+  for (let i = 1; i <= MAX_CARD_VERSIONS + 3; i += 1) {
+    const row = store.get('mock-cap') ?? null;
+    appendCardVersion(store, 'mock-cap', { id: `v${nextCardVersionSeq(row)}`, holes: [mockHole(1, MOCK_TEE, 380 + i)] });
+  }
+  const row = store.get('mock-cap');
+  assert.equal(row.versions.length, MAX_CARD_VERSIONS);
+  assert.equal(row.versions[0].id, 'v4');
+  assert.equal(nextCardVersionSeq(row), MAX_CARD_VERSIONS + 4);
+  setCardFlag(store, 'mock-cap', 'revert');
+  assert.throws(() => appendCardVersion(store, 'mock-cap', { id: 'late', holes: [] }), /reverted/);
+  assert.equal(row.versions.length, MAX_CARD_VERSIONS);
+});
+
+test('B26: a revert pins the version it served; later versions cannot shift it', () => {
+  const store = new Map();
+  appendCardVersion(store, 'mock-pin', { id: 'v1', holes: [mockHole(1, MOCK_TEE, 401)] });
+  appendCardVersion(store, 'mock-pin', { id: 'v2', holes: [mockHole(1, MOCK_TEE, 390)] });
+  assert.equal(setCardFlag(store, 'mock-pin', 'revert')?.card.id, 'v1');
+  // Even if a v3 reached the row some other way, the pinned v1 is served, not versions[length-2].
+  store.get('mock-pin').versions.push({ id: 'v3', holes: [mockHole(1, MOCK_TEE, 402)] });
+  assert.equal(readServedCard(store.get('mock-pin'))?.card.id, 'v1');
+  assert.equal(setCardFlag(store, 'mock-pin', 'revert')?.card.id, 'v1');
+  // Live after a revert skips the rejected v2 and serves the newest that was not rejected.
+  assert.equal(setCardFlag(store, 'mock-pin', 'live')?.card.id, 'v3');
 });
