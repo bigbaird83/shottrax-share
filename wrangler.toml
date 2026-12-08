@@ -72,8 +72,8 @@ GOLFAPI_INSTALL_DAILY_CALL_BACKSTOP = "20"
 GOLFAPI_DAILY_CAP = "500"
 GOLFAPI_MONTHLY_CAP = "3500"
 # Never-expire reserve. A paid call is refused when it would leave
-# apiRequestsLeft below this, including allowlisted installs. Landing on
-# 156 is allowed. The allowlist still skips the per-phone limits and the
+# apiRequestsLeft below this, including exempt requests. Landing on
+# 156 is allowed. An exempt request still skips the per-phone limits and the
 # 500/3500 caps. Unknown balance does not block. KV and edge hits ignore it.
 GOLFAPI_CREDIT_FLOOR = "156"
 GOLFAPI_PLAN_MONTHLY = "4000"
@@ -93,3 +93,12 @@ TERRAIN_MAX_GRID_POINTS = "6000"
 # gates PUT /course-card/v1/{id}; unset means every PUT is 503. Optional vars (defaults
 # in course-card.js): COURSE_CARD_PUTS_PER_COURSE_HOUR = 6, COURSE_CARD_PUTS_PER_HOUR = 120.
 # The KV counters are best-effort (read then write, not atomic). The write key is the gate.
+
+# Golfapi secrets (names only, never commit values): GOLFAPI_KEY, GOLF_COURSES_API_KEY,
+# GOLFAPI_EXEMPT_KEY (random, 32+ characters; sent as the X-ShotTraxx-Exempt-Key header;
+# unset or shorter exempts nobody; an install id never exempts) and GOLFAPI_IP_SALT
+# (random; salts the stored per-IP hashes; unset still limits, with a public default salt
+# and a log warning). The old GOLFAPI_ALLOWLIST secret is no longer read by the proxy
+# that entry.js routes /golfapi/* to. Delete it from Cloudflare.
+# Optional vars for per-IP caps on new opens: GOLFAPI_IP_DAY (150), GOLFAPI_IP_WEEK (1050),
+# GOLFAPI_IP_MONTH (4650). Defaults are in golf-proxy.js. Do not set them unless they change.

@@ -24,16 +24,16 @@
  * value, is not a US App Store account, except the field-build case below.
  *
  * GET /golfapi/v2.3/status is answered here. It is never forwarded and it
- * costs no credit. It reads `X-Install-Id`, compares it to `GOLFAPI_ALLOWLIST`,
- * and returns `{ "exempt": boolean, "dailyPulls": number }`. `dailyPulls` is
+ * costs no credit. It checks `X-ShotTraxx-Exempt-Key` against the Worker
+ * secret `GOLFAPI_EXEMPT_KEY` and returns `{ "exempt": boolean, "dailyPulls": number }`. `dailyPulls` is
  * GOLFAPI_INSTALL_DAILY_PULLS. The credit backstop and the search cap are not in this body.
  * `/status` is computed per request,
  * sent with `Cache-Control: no-store`, and kept out of every cache (edge
  * cache and KV included). It does not get `X-ShotTraxx-Golfapi-Exempt`.
  *
  * `X-ShotTraxx-Golfapi-Exempt` is added on proxied golfapi replies AFTER the
- * KV / edge lookup, computed from that request's install ID, and never stored
- * in KV or the edge cache. `1` is allowlisted. Any other value is not.
+ * KV / edge lookup, computed from that request's exempt key, and never stored
+ * in KV or the edge cache. `1` is exempt. Any other value is not.
  *
  * A paid golfapi pull is forwarded only when the install is exempt, the
  * storefront header is `US` / `USA`, or the field-build exception applies.
@@ -56,13 +56,28 @@
  * is hardcoded to country=US. See `golfapiSpendAllowed`. The exception applies
  * only when that header is absent entirely.
  *
- * Secrets (names only): GOLFAPI_KEY, GOLF_COURSES_API_KEY, GOLFAPI_ALLOWLIST.
- * Allowlist value CoS sets: id_1791116603913_10pagfk2. Empty means nobody
- * is exempt. Exact match. Not hardcoded here.
+ * Per-IP limits: a new open (a paid course open or a name search that calls
+ * golfapi) counts once against the caller's IP, hashed from CF-Connecting-IP
+ * with the secret GOLFAPI_IP_SALT. Raw IPs are never stored. At the day cap
+ * (150), week cap (1050) or month cap (4650) the Worker answers `429`
+ * `golfapi_limited` with reason `ip_day`, `ip_week` or `ip_month`, in the same
+ * GolfapiCounter `reserve` op as the install and app caps, so a refused
+ * request reserves nothing. Further calls inside an open and stored copies do
+ * not count. A fully refunded open gives its IP slot back. An exempt request
+ * skips these. No CF-Connecting-IP header means no IP limit (Cloudflare always
+ * sets it). Unset GOLFAPI_IP_SALT still limits, with a default salt and a log
+ * warning. Set GOLFAPI_IP_SALT in production: the default is a public constant.
  *
- * Vars: GOLFAPI_INSTALL_DAILY_PULLS (4), GOLFAPI_DAILY_CAP (150),
- * GOLFAPI_MONTHLY_CAP (450), GOLFAPI_CREDIT_FLOOR (156),
- * GOLFAPI_PLAN_MONTHLY (500), GOLFAPI_CYCLE_DAY (5),
+ * Secrets (names only): GOLFAPI_KEY, GOLF_COURSES_API_KEY, GOLFAPI_EXEMPT_KEY,
+ * GOLFAPI_IP_SALT.
+ * GOLFAPI_EXEMPT_KEY is a random value of at least 32 characters, set only with
+ * `wrangler secret put`. Unset or shorter means nobody is exempt. The old
+ * install-id GOLFAPI_ALLOWLIST is not read at all. Not hardcoded here.
+ *
+ * Vars: GOLFAPI_INSTALL_DAILY_PULLS (4), GOLFAPI_DAILY_CAP (code default 150; live 500),
+ * GOLFAPI_MONTHLY_CAP (code default 450; live 3500), GOLFAPI_CREDIT_FLOOR (156),
+ * GOLFAPI_PLAN_MONTHLY (code default 500; live 4000), GOLFAPI_CYCLE_DAY (5),
+ * GOLFAPI_IP_DAY (150), GOLFAPI_IP_WEEK (1050), GOLFAPI_IP_MONTH (4650),
  * GOLFAPI_INSTALL_DAILY_SEARCHES (30, not returned to the phone),
  * GOLFAPI_INSTALL_DAILY_CALL_BACKSTOP (20 credits, not returned to the phone),
  * GOLFAPI_ROLLOVER_CREDITS (156, never-expire balance the stockpile keeps),
@@ -86,9 +101,9 @@
  *
  * GOLFAPI_CREDIT_FLOOR is the never-expire reserve (156). The live Worker
  * enforces it. A paid call is refused with golfapi_limited when that call
- * would leave apiRequestsLeft below the floor, including an allowlisted
- * install. A call that lands on 156 is allowed. The allowlist still skips
- * the per-phone pull limit and the 150/450 caps. A balance that has never been seen does not block.
+ * would leave apiRequestsLeft below the floor, including an exempt
+ * install. A call that lands on 156 is allowed. The exemption still skips
+ * the per-phone pull limit and the 500/3500 caps. A balance that has never been seen does not block.
  * A KV or edge hit is never refused by the floor. The number is read from
  * the JSON field apiRequestsLeft, else the apiRequestsLeft or
  * X-Api-Requests-Left header, and stored at gq:balance in GOLFAPI_KV.
@@ -107,7 +122,7 @@
  * { at, kind: search|course|coordinates, query (search only, trimmed, max 80),
  *   courseId, courseName, credits (0.1 or 1, from the settled tenths) }.
  * Not logged: KV or edge copies, stored zero-hit searches, refunds, refusals,
- * course-card reads, exempt (allowlisted) installs, which never open or settle,
+ * course-card reads, exempt requests, which never open or settle,
  * and stockpile or terrain spend. No install id, storefront, IP, user agent,
  * or key is stored. GET /admin/pulls[?cycle=YYYY-MM-DD] returns
  * { cycleId, rows (newest first), totals: { search, course, coordinates:
@@ -181,6 +196,23 @@ const PULL_CREDIT_TENTHS = 10;
 /** One search plus a course pull and a coordinates pull. Room check for a new open. */
 const OPEN_ROOM_TENTHS = SEARCH_CREDIT_TENTHS + PULL_CREDIT_TENTHS + PULL_CREDIT_TENTHS;
 const DEFAULT_APP_DAILY = 150;
+/**
+ * Per-IP caps on new opens (a course open or a name search that calls golfapi).
+ * Values and meaning are the live shottrax-share Worker's GOLFAPI_DEFAULTS in
+ * worker/deploy-share/live-shottrax-share.js: ipDay 150, ipWeek 1050 (7 x 150),
+ * ipMonth 4650 (31 x 150). Carrier NAT puts many phones behind one IP, so
+ * week and month can never bind before the daily cap. Env GOLFAPI_IP_DAY,
+ * GOLFAPI_IP_WEEK and GOLFAPI_IP_MONTH override them, as on the live Worker.
+ */
+const DEFAULT_IP_DAY = 150;
+const DEFAULT_IP_WEEK = 1050;
+const DEFAULT_IP_MONTH = 4650;
+/**
+ * Used only when the GOLFAPI_IP_SALT secret is unset. Limits stay on, but the
+ * stored hashes are then guessable from the IPv4 space, so set the secret.
+ */
+const DEFAULT_IP_SALT = 'shottrax-golfapi-ip-v1:';
+let warnedDefaultIpSalt = false;
 const DEFAULT_APP_MONTHLY = 450;
 const DEFAULT_PLAN_MONTHLY = 500;
 const DEFAULT_CYCLE_DAY = 5;
@@ -204,8 +236,10 @@ const DEFAULT_LOCK_TTL_SEC = 120;
 const DEFAULT_LOCK_WAIT_MS = 400;
 const OPEN_WINDOW_MS = 15 * 60 * 1000;
 
-/** Doc's install. CoS puts this in the GOLFAPI_ALLOWLIST secret. Not auto-exempt. */
-export const DOC_GOLFAPI_ALLOWLIST_ID = 'id_1791116603913_10pagfk2';
+/** Request header that carries the owner's exemption key. Never an install id. */
+export const GOLFAPI_EXEMPT_KEY_HEADER = 'X-ShotTraxx-Exempt-Key';
+/** A GOLFAPI_EXEMPT_KEY shorter than this is treated as not set. */
+export const GOLFAPI_EXEMPT_KEY_MIN_LENGTH = 32;
 
 const TERRAIN_PREFIX = '/terrain/v1/';
 const USGS_3DEP_SAMPLES_URL =
@@ -333,24 +367,35 @@ function intEnv(env, name, fallback) {
   return Math.floor(n);
 }
 
-function golfApiAllowlist(env) {
-  const raw = env && typeof env.GOLFAPI_ALLOWLIST === 'string' ? env.GOLFAPI_ALLOWLIST : '';
-  const ids = new Set();
-  for (const part of raw.split(/[\s,]+/)) {
-    const id = part.trim();
-    if (id) ids.add(id);
+/**
+ * Compare two strings without stopping at the first difference or at a
+ * length mismatch. The loop always runs over the longer string.
+ */
+function constantTimeEqual(a, b) {
+  const len = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < len; i += 1) {
+    diff |= (i < a.length ? a.charCodeAt(i) : 0) ^ (i < b.length ? b.charCodeAt(i) : 0);
   }
-  return ids;
+  return diff === 0;
 }
 
 function installIdOf(request) {
   return (request.headers.get(INSTALL_HEADER) ?? '').trim();
 }
 
+/**
+ * Exempt only when the request carries X-ShotTraxx-Exempt-Key and it equals the
+ * Worker secret GOLFAPI_EXEMPT_KEY. An install id never grants anything. A key
+ * shorter than GOLFAPI_EXEMPT_KEY_MIN_LENGTH counts as not set, so a blank or
+ * weak secret exempts nobody.
+ */
 function installIsExempt(request, env) {
-  const id = installIdOf(request);
-  if (!id) return false;
-  return golfApiAllowlist(env).has(id);
+  const expected = typeof env?.GOLFAPI_EXEMPT_KEY === 'string' ? env.GOLFAPI_EXEMPT_KEY.trim() : '';
+  if (expected.length < GOLFAPI_EXEMPT_KEY_MIN_LENGTH) return false;
+  const got = (request.headers.get(GOLFAPI_EXEMPT_KEY_HEADER) ?? '').trim();
+  if (!got) return false;
+  return constantTimeEqual(got, expected);
 }
 
 /**
@@ -376,7 +421,7 @@ function queryCountryIsUs(url) {
 /**
  * Header goes on the response the phone sees, after the KV / edge lookup.
  * The stored response has no exempt header. Computed from this request's
- * install ID. `1` is allowlisted. Any other value is not.
+ * install ID. `1` is exempt. Any other value is not.
  */
 function withExemptHeader(response, exempt) {
   const headers = new Headers(response.headers);
@@ -417,6 +462,56 @@ function utcDay(now) {
 function secondsUntilUtcDay(now) {
   const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
   return Math.max(1, Math.ceil((next - now.getTime()) / 1000));
+}
+
+/** UTC calendar periods for the per-IP counters (ISO week, like the live Worker). */
+function ipPeriods(now) {
+  const pad = (n) => String(n).padStart(2, '0');
+  const year = now.getUTCFullYear();
+  const monthIndex = now.getUTCMonth();
+  const date = now.getUTCDate();
+  const thursday = new Date(Date.UTC(year, monthIndex, date));
+  const weekday = thursday.getUTCDay() || 7;
+  thursday.setUTCDate(thursday.getUTCDate() + 4 - weekday);
+  const isoYear = thursday.getUTCFullYear();
+  const weekNo = Math.ceil(((thursday.getTime() - Date.UTC(isoYear, 0, 1)) / 864e5 + 1) / 7);
+  return {
+    day: `${year}-${pad(monthIndex + 1)}-${pad(date)}`,
+    week: `${isoYear}-W${pad(weekNo)}`,
+    month: `${year}-${pad(monthIndex + 1)}`,
+  };
+}
+
+function secondsUntilUtcWeek(now) {
+  const weekday = now.getUTCDay() || 7;
+  const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + (8 - weekday));
+  return Math.max(1, Math.ceil((next - now.getTime()) / 1000));
+}
+
+function secondsUntilUtcMonth(now) {
+  const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
+  return Math.max(1, Math.ceil((next - now.getTime()) / 1000));
+}
+
+/**
+ * Salted SHA-256 of CF-Connecting-IP. The raw IP is never stored or logged.
+ * Salt is the Worker secret GOLFAPI_IP_SALT. When it is unset the limits still
+ * apply with a fixed default salt, and one warning is logged per isolate.
+ * Returns null when the header is missing (Cloudflare always sets it).
+ */
+async function hashedClientIp(request, env) {
+  const raw = (request.headers.get('CF-Connecting-IP') ?? '').trim();
+  if (!raw || raw.length > 64 || /\s/.test(raw)) return null;
+  let salt = secretOf(env, 'GOLFAPI_IP_SALT');
+  if (!salt) {
+    if (!warnedDefaultIpSalt) {
+      warnedDefaultIpSalt = true;
+      console.log('GOLFAPI_IP_SALT is not set: per-IP limits use the default salt');
+    }
+    salt = DEFAULT_IP_SALT;
+  }
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${salt}${raw}`));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 function cycleDayOf(env) {
@@ -530,8 +625,8 @@ function idsMarkedUsByBody(node, into) {
 /**
  * Who may trigger a paid golfapi pull.
  *
- * 1. Allowlisted install: exempt from the storefront rule, the 4-pull limit,
- *    the search cap, the credit backstop, and the 150/450 caps. Not exempt from GOLFAPI_CREDIT_FLOOR.
+ * 1. Exempt request (valid exempt key): exempt from the storefront rule, the 4-pull limit,
+ *    the search cap, the credit backstop, and the 500/3500 caps. Not exempt from GOLFAPI_CREDIT_FLOOR.
  * 2. Header present and US/USA: any course worldwide, caps still apply.
  * 3. Field builds 149–151 ONLY. The header is absent entirely (not present
  *    and blank). Then either the query country is US/USA (those builds
@@ -583,10 +678,19 @@ async function counterFetch(env, body) {
   return response.json();
 }
 
-function creditKeySet(install, now, env) {
+function creditKeySet(install, now, env, ipHash = null) {
   const day = utcDay(now);
   const cycleId = golfapiCycleId(now, cycleDayOf(env));
+  const periods = ipPeriods(now);
+  const ipKeys = ipHash
+    ? {
+        ipDayKey: `golfapi:ip:day:${ipHash}:${periods.day}`,
+        ipWeekKey: `golfapi:ip:week:${ipHash}:${periods.week}`,
+        ipMonthKey: `golfapi:ip:month:${ipHash}:${periods.month}`,
+      }
+    : {};
   return {
+    ...ipKeys,
     installKey: `golfapi:credit:install:${install}:${day}`,
     pullKey: `golfapi:pull:${install}:${day}`,
     searchKey: `golfapi:search:${install}:${day}`,
@@ -1191,7 +1295,8 @@ async function handleGolfApi(request, url, rest, env, exempt, ctx) {
 
   let openKey = null;
   let pendingAlert = null;
-  const usage = creditKeySet(installIdOf(request) || 'none', now, env);
+  const ipHash = exempt ? null : await hashedClientIp(request, env);
+  const usage = creditKeySet(installIdOf(request) || 'none', now, env, ipHash);
   if (!exempt) {
     const reserved = await counterFetch(env, {
       op: 'reserve',
@@ -1202,6 +1307,11 @@ async function handleGolfApi(request, url, rest, env, exempt, ctx) {
       callCap: intEnv(env, 'GOLFAPI_INSTALL_DAILY_CALL_BACKSTOP', DEFAULT_CALL_BACKSTOP),
       pullCap: intEnv(env, 'GOLFAPI_INSTALL_DAILY_PULLS', DEFAULT_INSTALL_PULLS),
       searchCap: intEnv(env, 'GOLFAPI_INSTALL_DAILY_SEARCHES', DEFAULT_DAILY_SEARCHES),
+      ipDayCap: intEnv(env, 'GOLFAPI_IP_DAY', DEFAULT_IP_DAY),
+      ipWeekCap: intEnv(env, 'GOLFAPI_IP_WEEK', DEFAULT_IP_WEEK),
+      ipMonthCap: intEnv(env, 'GOLFAPI_IP_MONTH', DEFAULT_IP_MONTH),
+      retryIpWeek: secondsUntilUtcWeek(now),
+      retryIpMonth: secondsUntilUtcMonth(now),
       dayCap: intEnv(env, 'GOLFAPI_DAILY_CAP', DEFAULT_APP_DAILY),
       monthCap: intEnv(env, 'GOLFAPI_MONTHLY_CAP', DEFAULT_APP_MONTHLY),
       planMonthly: intEnv(env, 'GOLFAPI_PLAN_MONTHLY', DEFAULT_PLAN_MONTHLY),
@@ -1213,7 +1323,7 @@ async function handleGolfApi(request, url, rest, env, exempt, ctx) {
     });
     if (!reserved) return json(503, { error: 'not_configured' });
     if (reserved.ok === false) {
-      const demandReason = reserved.reason === 'phone_limit' ? 'phone_limit' : 'app_cap';
+      const demandReason = reserved.reason === 'phone_limit' || String(reserved.reason).startsWith('ip_') ? 'phone_limit' : 'app_cap';
       if (pathId) await logKnownRefusal(env, now, demandReason, pathId);
       else if (search && demandReason === 'phone_limit') {
         await noteCourses(env, now, 'phone_limit', [{
@@ -1940,6 +2050,21 @@ export class GolfapiCounter {
     return null;
   }
 
+  /** True when this IP is at a cap. Nothing is written. */
+  ipBlocked(body) {
+    if (!body.ipDayKey) return null;
+    if (body.ipDayCap != null && this.num(body.ipDayKey) >= Number(body.ipDayCap)) {
+      return { ok: false, reason: 'ip_day', retryAfterSec: body.retryDay };
+    }
+    if (body.ipWeekCap != null && this.num(body.ipWeekKey) >= Number(body.ipWeekCap)) {
+      return { ok: false, reason: 'ip_week', retryAfterSec: body.retryIpWeek };
+    }
+    if (body.ipMonthCap != null && this.num(body.ipMonthKey) >= Number(body.ipMonthCap)) {
+      return { ok: false, reason: 'ip_month', retryAfterSec: body.retryIpMonth };
+    }
+    return null;
+  }
+
   charge(open, tenths) {
     this.addCredits(open.installKey, tenths);
     this.addCredits(open.dayKey, tenths);
@@ -2001,9 +2126,14 @@ export class GolfapiCounter {
       const pulls = this.pullBlocked(body);
       if (pulls) return pulls;
     }
+    const ipRefused = this.ipBlocked(body);
+    if (ipRefused) return ipRefused;
     const blocked = take(null, null);
     if (blocked) return blocked;
+    const ipKeys = body.ipDayKey ? [body.ipDayKey, body.ipWeekKey, body.ipMonthKey] : null;
+    if (ipKeys) for (const key of ipKeys) this.add(key, 1);
     const created = {
+      ipKeys,
       at: body.now,
       courseId,
       calls: 1,
@@ -2328,6 +2458,15 @@ export class GolfapiCounter {
       open.held -= 1;
       open.pendingTenths = 0;
       if (body.uncountSearch && body.searchKey) this.add(body.searchKey, -1);
+      // A fully refunded open never produced a usable pull. Drop the row so a
+      // retry is a new open: it re-checks the IP cap and counts again.
+      if (open.held === 0 && open.spent === 0) {
+        if (Array.isArray(open.ipKeys)) {
+          for (const key of open.ipKeys) this.add(key, -1);
+        }
+        this.del(body.openKey);
+        return { ok: true, held: 0, spent: 0 };
+      }
     }
     this.writeOpen(body.openKey, open);
     return { ok: true, held: open.held, spent: open.spent };
