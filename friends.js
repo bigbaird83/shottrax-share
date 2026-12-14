@@ -97,6 +97,21 @@ const PHOTOS_BODY_LIMIT = 1024;
 export const OWN_PHOTO_NONE = "none";
 const OWN_PHOTO_VERSION_RE = /^[0-9a-f]{16}$/;
 const ROUND_TTL_SECONDS = 365 * 24 * 60 * 60;
+/**
+ * Friend round shots (Brian Baird OK 2026-12-13, 11:25 to 11:55 PM CT): a shared finished round
+ * may carry its shots in the compact v1 form ShotTraxx sends (src/domain/friendRoundShots.ts).
+ * Round: shotsV (1), shotClubs (the club table), shotsOff (true: the owner has Share shots/stats
+ * off). Hole: sh, rows of integers [n, club, yd, res] plus optional [mask, ...deltas]:
+ * - n: stroke 1..15, rising. club: index into shotClubs, or -1. yd: 0..700 or -1.
+ * - res: 0, or 1 + the index in LIVE_SHOT_RESULTS. A "Putt" never has yards or a point.
+ * - mask 1 start, 2 end, 3 both; each point is two integers in 1e-5 degrees (5 decimals,
+ *   about 1 m), the change from the hole's previous point (the first from 0, 0).
+ * The body limit for publish is unchanged (8192); the phone drops shots over 7.5 KB.
+ */
+export const ROUND_SHOTS_VERSION = 1;
+export const ROUND_SHOT_CLUBS_MAX = 24;
+const ROUND_SHOT_FIELDS = ["shotsV", "shotClubs", "shotsOff"];
+const ROUND_SHOTS_CLEAR_BODY_LIMIT = 1024;
 const ROUND_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const PLAYED_ON_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const CLUB_RE = /^[A-Za-z0-9][A-Za-z0-9 +./-]{0,7}$/;
@@ -305,6 +320,7 @@ const FRIEND_ROUTES = {
   "/v1/friends/remove": { POST: removeFriend },
   "/v1/friends/rounds": { PUT: publishRound, GET: fetchRounds },
   "/v1/friends/rounds/delete": { POST: deleteRounds },
+  "/v1/friends/rounds/shots/clear": { POST: clearRoundShots },
   "/v1/friends/past": { PUT: setPastRounds },
   "/v1/friends/push": { PUT: registerPushToken },
   "/v1/friends/push/remove": { POST: removePushToken },
@@ -689,7 +705,8 @@ async function setPastRounds(request, env, cors) {
     const clean = sanitizeRound(round, caller.ownerId);
     if (!clean || seen.has(clean.id)) return friendJson(400, { error: "invalid_body" }, cors);
     seen.add(clean.id);
-    stored.push(clean);
+    // Past-round picks go without shots in v1 (the phone never sends them; any are left out).
+    stored.push(withoutRoundShots(clean));
   }
   if (!(await areFriends(boards, caller.ownerId, ownerId)) || !(await areFriends(boards, ownerId, caller.ownerId))) {
     return friendJson(409, { error: "not_friends" }, cors);
@@ -1017,6 +1034,51 @@ async function deleteRounds(request, env, cors) {
   const removed = existing.length - kept.length;
   if (removed > 0) await saveOwnedRounds(boards, caller.ownerId, kept);
   return friendJson(200, { ok: true, removed }, cors);
+}
+
+/**
+ * Share shots/stats turned off on the phone. Body {} (or empty). Every one of the caller's
+ * stored rounds (shared and past picks) loses its shot rows and club table and is marked
+ * shotsOff, so friends see "<Name> isn't sharing shots for this round." Scores stay shared.
+ * Same per-IP publish limit as publish and delete. Repeating it is harmless.
+ */
+async function clearRoundShots(request, env, cors) {
+  const friendKey = readFriendKey(request);
+  if (!friendKey) return friendJson(401, { error: "friend_key_required" }, cors);
+  const parsed = await readJsonObject(request, ROUND_SHOTS_CLEAR_BODY_LIMIT, true);
+  if (parsed.error) return friendJson(parsed.status, { error: parsed.error }, cors);
+  if (unknownFields(parsed.value, [])) return friendJson(400, { error: "invalid_body" }, cors);
+  const boards = boardsBinding(env);
+  if (!boards) return friendJson(503, { error: "boards_not_configured" }, cors);
+  const caller = await loadCaller(boards, friendKey);
+  if (!caller) return friendJson(401, { error: "friend_key_required" }, cors);
+  const limited = await consumeIpAction(request, env, "ippub:", cors);
+  if (limited) return limited;
+  const existing = await loadOwnedRounds(boards, caller.ownerId);
+  let cleared = 0;
+  const next = existing.map((round) => {
+    if (roundHasShotRows(round)) cleared += 1;
+    return { ...withoutRoundShots(round), shotsV: ROUND_SHOTS_VERSION, shotsOff: true };
+  });
+  if (next.length > 0) await saveOwnedRounds(boards, caller.ownerId, next);
+  return friendJson(200, { ok: true, cleared }, cors);
+}
+
+function roundHasShotRows(round) {
+  return Array.isArray(round.holes) && round.holes.some((hole) => Array.isArray(hole.sh));
+}
+
+/** The round with no shot fields at all (rows, club table, version, off flag). Other keys stay. */
+function withoutRoundShots(round) {
+  const { shotsV: _v, shotClubs: _clubs, shotsOff: _off, ...rest } = round;
+  return {
+    ...rest,
+    holes: round.holes.map((hole) => {
+      if (!Object.hasOwn(hole, "sh")) return hole;
+      const { sh: _sh, ...h } = hole;
+      return h;
+    }),
+  };
 }
 
 async function listRequests(request, env, cors) {
@@ -1639,7 +1701,7 @@ async function loadOwnedRounds(boards, ownerId) {
  */
 function sanitizeRound(round, callerOwnerId, stored = false) {
   if (round == null || typeof round !== "object" || Array.isArray(round)) return null;
-  if (unknownFields(round, ["id", "ownerId", "courseName", "playedOn", "gross", "toPar", "holes", "scramble"])) return null;
+  if (unknownFields(round, ["id", "ownerId", "courseName", "playedOn", "gross", "toPar", "holes", "scramble", ...ROUND_SHOT_FIELDS])) return null;
   if (typeof round.id !== "string" || !ROUND_ID_RE.test(round.id)) return null;
   if (Object.hasOwn(round, "ownerId") && round.ownerId !== callerOwnerId) return null;
   if (!validCourseName(round.courseName)) return null;
@@ -1649,13 +1711,24 @@ function sanitizeRound(round, callerOwnerId, stored = false) {
   if (!Array.isArray(round.holes) || round.holes.length < 1 || round.holes.length > 18) return null;
   const holes = [];
   const seen = new Set();
+  const rawRows = new Map();
   for (const hole of round.holes) {
-    const clean = sanitizeHole(hole);
+    // Shot rows ride on the hole; the hole's own fields still go through sanitizeHole.
+    let rest = hole;
+    if (hole != null && typeof hole === "object" && !Array.isArray(hole) && Object.hasOwn(hole, "sh")) {
+      const { sh, ...others } = hole;
+      rest = others;
+      rawRows.set(holes.length, sh);
+    }
+    const clean = sanitizeHole(rest);
     if (!clean) return null;
     if (seen.has(clean.hole)) return null;
     seen.add(clean.hole);
     holes.push(clean);
   }
+  const shots = sanitizeRoundShots(round, rawRows);
+  // A bad shot field refuses a round from the phone; a stored round keeps its scorecard without shots.
+  if (!shots && !stored) return null;
   let scramble = null;
   if (Object.hasOwn(round, "scramble")) {
     scramble = stored ? sanitizeStoredScramble(round.scramble) : sanitizeScramble(round.scramble);
@@ -1671,6 +1744,84 @@ function sanitizeRound(round, callerOwnerId, stored = false) {
     holes,
   };
   if (scramble) out.scramble = scramble;
+  if (shots && shots.shotsV) {
+    out.shotsV = ROUND_SHOTS_VERSION;
+    for (const [index, rows] of shots.rows) holes[index].sh = rows;
+    if (shots.shotClubs) out.shotClubs = shots.shotClubs;
+    if (shots.shotsOff) out.shotsOff = true;
+  }
+  return out;
+}
+
+/**
+ * The round's shot fields, checked: { shotsV, shotClubs, shotsOff, rows } or {} when it has
+ * none. Null when anything is off: a version other than 1, rows or a club table without the
+ * version, shotsOff with rows, a club table nothing uses, or a row that does not decode.
+ */
+function sanitizeRoundShots(round, rawRows) {
+  const has = ROUND_SHOT_FIELDS.some((field) => Object.hasOwn(round, field)) || rawRows.size > 0;
+  if (!has) return {};
+  if (round.shotsV !== ROUND_SHOTS_VERSION) return null;
+  let shotClubs = null;
+  if (Object.hasOwn(round, "shotClubs")) {
+    shotClubs = validShotClubs(round.shotClubs);
+    if (!shotClubs) return null;
+  }
+  if (Object.hasOwn(round, "shotsOff")) {
+    if (round.shotsOff !== true || shotClubs || rawRows.size > 0) return null;
+    return { shotsV: ROUND_SHOTS_VERSION, shotsOff: true, rows: new Map() };
+  }
+  const rows = new Map();
+  for (const [index, raw] of rawRows) {
+    const clean = validShotRows(raw, shotClubs ?? []);
+    if (!clean) return null;
+    rows.set(index, clean);
+  }
+  if (shotClubs && rows.size === 0) return null;
+  return { shotsV: ROUND_SHOTS_VERSION, shotClubs, rows };
+}
+
+function validShotClubs(value) {
+  if (!Array.isArray(value) || value.length < 1 || value.length > ROUND_SHOT_CLUBS_MAX) return null;
+  const out = [];
+  for (const club of value) {
+    if (typeof club !== "string" || !CLUB_RE.test(club) || out.includes(club)) return null;
+    out.push(club);
+  }
+  return out;
+}
+
+/** One hole's compact rows, copied, or null. Same limits as a live shot (15 shots, 700 yd, 5 decimals). */
+function validShotRows(raw, clubs) {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > LIVE_SHOT_LIMIT) return null;
+  const latMax = 90 * LIVE_COORD_SCALE;
+  const lonMax = 180 * LIVE_COORD_SCALE;
+  const out = [];
+  let lat = 0;
+  let lon = 0;
+  let lastN = 0;
+  for (const row of raw) {
+    if (!Array.isArray(row) || (row.length !== 4 && row.length !== 7 && row.length !== 9)) return null;
+    if (!row.every((value) => Number.isSafeInteger(value))) return null;
+    const [n, club, yd, res] = row;
+    if (n < 1 || n > LIVE_SHOT_LIMIT || n <= lastN) return null;
+    lastN = n;
+    if (club < -1 || club >= clubs.length) return null;
+    const putt = club >= 0 && clubs[club] === LIVE_PUTT_CLUB;
+    if (yd < -1 || yd > LIVE_SHOT_MAX_YARDS || (putt && yd !== -1)) return null;
+    if (res < 0 || res > LIVE_SHOT_RESULTS.length) return null;
+    if (row.length > 4) {
+      if (putt) return null;
+      const mask = row[4];
+      if (row.length === 9 ? mask !== 3 : mask !== 1 && mask !== 2) return null;
+      for (let at = 5; at < row.length; at += 2) {
+        lat += row[at];
+        lon += row[at + 1];
+        if (Math.abs(lat) > latMax || Math.abs(lon) > lonMax) return null;
+      }
+    }
+    out.push(row.slice());
+  }
   return out;
 }
 
