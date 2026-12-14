@@ -122,7 +122,7 @@ Your round in progress, for friends. `hole` is the current hole (1 to 18). `hole
 
 Optional `skippedHoles` (Brian Baird OK Oct 23, 2026, 11:55 PM CT): an array of up to 18 hole numbers (integers 1 to 18) the golfer skipped, so friends see "Skipped" instead of unscored. Repeats are merged and the list is stored sorted. A hole that is also in `holes`, or the current `hole` when top-level `shots` are sent, is `400`. An empty list or a missing field stores nothing, so older apps keep working unchanged.
 
-Shots (live rounds only) sit on a hole as `shots`, 1 to 15, and top-level `shots` is the current hole. Top-level `shots` is refused when that hole already has a score. Shot allowlist: `n`, `club`, `yd`, `s`, `e`, `res`. `s` and `e` are `[lat, lon]`. Brian decided on Oct 23, 2026 at 10:02 AM CT that a coordinate with 6 or more decimal places is accepted and rounded to 5 decimal places on write, and followers are served that rounded value. Rounding is `Math.round` (half toward +∞): `10.123456` is stored as `10.12346`, `10.123455` as `10.12346`, and `-10.123455` as `-10.12345`. A non-numeric coordinate, or one outside −90..90 latitude or −180..180 longitude after that rounding, is `invalid_body` and nothing is stored. Putts (`club` `"Putt"`) carry no yards and no coordinates. `res` is `fairway`, `rough`, `sand`, `green`, `holed`, or `missed`. `holed` is only on a scored hole. Per-shot `club`, `yd`, and lat/lon are served to followers whether or not `clubAverages` is on. Published rounds and past rounds still refuse `shots`.
+Shots (live rounds only) sit on a hole as `shots`, 1 to 15, and top-level `shots` is the current hole. Top-level `shots` is refused when that hole already has a score. Shot allowlist: `n`, `club`, `yd`, `s`, `e`, `res`. `s` and `e` are `[lat, lon]`. Brian decided on Oct 23, 2026 at 10:02 AM CT that a coordinate with 6 or more decimal places is accepted and rounded to 5 decimal places on write, and followers are served that rounded value. Rounding is `Math.round` (half toward +∞): `10.123456` is stored as `10.12346`, `10.123455` as `10.12346`, and `-10.123455` as `-10.12345`. A non-numeric coordinate, or one outside −90..90 latitude or −180..180 longitude after that rounding, is `invalid_body` and nothing is stored. Putts (`club` `"Putt"`) carry no yards and no coordinates. `res` is `fairway`, `rough`, `sand`, `green`, `holed`, or `missed`. `holed` is only on a scored hole. Per-shot `club`, `yd`, and lat/lon are served to followers whether or not `clubAverages` is on. Published rounds and past rounds still refuse `shots`. A published round carries its shots in the compact `sh` form instead (see Shared round shots); past rounds carry none.
 
 Round-level or hole-level GPS (`lat`, `lng`, `lon`, `position`, and any other key not in the allowlist) is `400` `{ "error": "invalid_body" }`. Shot coordinates are only the `s` and `e` pairs above.
 
@@ -374,6 +374,18 @@ Each entry is a stored round from an accepted friend, plus the caller's own publ
 
 Fetch reads `3 + 2N + F` KV values and does not list. `N` is the caller's friend-list length. `F` is how many of those friends are unblocked in both directions (`F` ≤ `N`). The reads are 1 auth row, 1 `fr:friends:` list, 1 own `fr:rounds:` value, 2 block checks per friend, and 1 round-list read per unblocked friend. When nobody is blocked, that is `3 + 3N` gets.
 
+### clearRoundShots
+
+`POST /v1/friends/rounds/shots/clear`
+
+Body `{}` or empty, at most 1024 bytes. Any field is `invalid_body`.
+
+Sent when the owner turns Share shots/stats off. Every round in the caller's `fr:rounds:` value, shared rounds and past picks alike, loses its `sh` rows and `shotClubs` and is stored with `shotsV: 1` and `shotsOff: true`. Scores, stats, `to`, and `scramble` stay. Other owners' rounds are not touched. Repeating it is harmless.
+
+Uses the `ippub:` per-IP limit (60 per hour, shared with publish and unshare). No friend key, or an unknown one, is `401` `friend_key_required`.
+
+`200` `{ "ok": true, "cleared": <rounds that had shot rows> }`
+
 ## Code lookup
 
 `POST /v1/friends/codes/lookup`
@@ -403,7 +415,7 @@ One SQLite-backed Durable Object, class `FriendGuessLimiter`, binding `FRIEND_GU
 | Friend key | 8 lookups | 60 minutes |
 | IP hash, when `CF-Connecting-IP` is present | 24 lookups | 60 minutes |
 | IP hash, `getCode` (`ipget:`) | 30 calls | 60 minutes |
-| IP hash, `publishRound` including unshare (`ippub:`) | 60 calls | 60 minutes |
+| IP hash, `publishRound` including unshare, and `clearRoundShots` (`ippub:`) | 60 calls | 60 minutes |
 | Friend key, `GET /v1/friends/requests` (`keyreq:`) | 60 calls | 60 minutes |
 | IP hash, `GET /v1/friends/requests` (`ipreq:`), when `CF-Connecting-IP` is present | 60 calls | 60 minutes |
 | Friend key, `GET /v1/friends/list` (`keylist:`) | 60 calls | 60 minutes |
@@ -423,7 +435,7 @@ The object supports three operations. Only `attempt` is used by lookup. The othe
 
 ## Shared round
 
-Allowlist at the top level: `id`, `ownerId`, `courseName`, `playedOn`, `gross`, `toPar`, `holes`.
+Allowlist at the top level: `id`, `ownerId`, `courseName`, `playedOn`, `gross`, `toPar`, `holes`, and the optional `shotsV`, `shotClubs`, `shotsOff` (see Shared round shots).
 
 | Field | Rule |
 |---|---|
@@ -435,7 +447,7 @@ Allowlist at the top level: `id`, `ownerId`, `courseName`, `playedOn`, `gross`, 
 | `toPar` | Integer, −40 through 200. |
 | `holes` | Array of 1–18 objects. Each `hole` is an integer from 1 to 18, and the numbers are unique. A nine-hole round does not have to include holes 10–18. |
 
-Each hole allowlist: `hole`, `score`, `par`, and the optional stats below.
+Each hole allowlist: `hole`, `score`, `par`, the optional stats below, and optional `sh` (see Shared round shots).
 
 | Field | Rule |
 |---|---|
@@ -449,7 +461,7 @@ Each hole allowlist: `hole`, `score`, `par`, and the optional stats below.
 
 `fir`, `gir`, `putts`, and `clubs` live on the hole. When that share switch is off, the field is omitted on every hole. The Worker does not store or return `null` for it. A present `null` is `invalid_body`. A switch can be on while a single hole omits the stat (no fairway, no putts entered). The Worker never fills the hole in.
 
-No GPS, photos, or names, on the round or on a hole. `lat`, `lon`, `lng`, `gps`, `photo`, `photos`, `name`, `playerName`, `email`, and any other key not in the allowlist are `invalid_body`.
+No round-level or hole-level GPS, photos, or names. Shot points exist only inside `sh` rows. `lat`, `lon`, `lng`, `gps`, `photo`, `photos`, `name`, `playerName`, `email`, and any other key not in the allowlist are `invalid_body`.
 
 Example with FIR and putts on, and GIR and clubs off:
 
@@ -468,6 +480,21 @@ Example with FIR and putts on, and GIR and clubs off:
 }
 ```
 
+### Shared round shots
+
+Brian Baird approved friend round shots on Dec 13, 2026 (11:25 to 11:55 PM CT). A shared finished round may carry its shots in this compact v1 form inside the same publish body. The 8192-byte limit is unchanged; the phone drops the shots (never the scorecard) when the body would pass 7.5 KB.
+
+| Field | Rule |
+|---|---|
+| `shotsV` | Integer `1`. Required when any other shot field is present. Any other value is `invalid_body`. |
+| `shotClubs` | Array of 1–24 unique club short names, each matching the hole `clubs` pattern. Rows point into it. Refused when no hole has `sh`. |
+| `shotsOff` | `true` only: the owner has Share shots/stats off. Refused with `shotClubs` or any `sh`. |
+| hole `sh` | Array of 1–15 rows. Each row is all integers: `[n, club, yd, res]`, optionally followed by `mask` and points. |
+
+Row rules: `n` is the stroke, 1–15, rising within the hole. `club` is an index into `shotClubs` or `-1`. `yd` is 0–700 or `-1`. `res` is `0` (none) or 1 plus the index in the live result list. `mask` is `1` (start), `2` (end) or `3` (both), followed by one or two `[lat, lon]` integer pairs in 1e-5 degrees (5 decimals), each the change from the hole's previous point (the first from 0, 0). The running point must stay within −90..90 and −180..180. A `Putt` row has `yd` `-1` and no points.
+
+Any bad shot field refuses the whole publish with `invalid_body` and stores nothing; the phone then resends without shots. A stored round whose shot fields fail these rules is served with its scorecard and without shots. Shots are served by `fetchRounds` with the round, to the same friends and on the same remove, block, unshare and delete rules. `setPastRounds` stores past picks without shots.
+
 League scores are these shared rounds. The Worker keeps one owner's rounds in one KV value for up to 1 year (`expirationTtl` of 365 days) or until unshare (`share: false` with `round: null`) deletes it, whichever comes first. Replacing a round refreshes that TTL. Text filtering for league titles and report notes is not part of this contract. Those fields are unknown today. Filtering comes later.
 
 An accepted friendship is capped at 50 friends per owner. `accept` checks both `fr:friends:` lists before it writes. If either person would go past 50, the call is `409` `{ "error": "friend_limit" }`, the pending request stays, and no friendship row is written.
@@ -483,13 +510,13 @@ Friend rows use the `fr:` prefix only. The keys this API writes are:
 - `fr:friend:<a>:<b>` — one direction of an accepted friendship. The value is `1`. Both directions are required.
 - `fr:friends:<ownerId>` — JSON array of the other owner ids. This is the fetch index and the 50-friend cap. `accept` writes both lists. `remove` and `block` take the other person out of both lists.
 - `fr:block:<blocker>:<blocked>` — the caller's block. The value is `1`.
-- `fr:rounds:<ownerId>` — JSON array of that owner's shared rounds, one value, `expirationTtl` of 365 days. This replaces per-round `fr:round:<owner>:<id>` keys. A past round carries `to: [ownerIds]`, the friends it was given to.
+- `fr:rounds:<ownerId>` — JSON array of that owner's shared rounds, one value, `expirationTtl` of 365 days. This replaces per-round `fr:round:<owner>:<id>` keys. A past round carries `to: [ownerIds]`, the friends it was given to. A shared round may carry shot rows (`sh`, with points in 1e-5 degrees) and `shotClubs`; `POST /v1/friends/rounds/shots/clear` strips them and sets `shotsOff`. Past rounds are stored without shots.
 - `fr:invname:<CODE>` — the invite name for that code, a plain string of 1–24 characters. `resetCode` deletes it with the old code.
 - `fr:ownname:<ownerId>` — the same invite name keyed by owner, written and cleared by setInviteName, deleted by resetCode. listFriends and listRequests return it as optional `name`. Names set before this key existed appear once the owner saves their invite name again.
 - `fr:ownphoto:<ownerId>` — the owner's photo, `{ "type": "image/jpeg", "data": "<base64>" }`, written by setInvitePhoto, deleted by `{ "photo": null }`. Not touched by resetCode. Returned only by `POST /v1/friends/photos` to mutual, unblocked friends.
 - `fr:ownphotov:<ownerId>` — that photo's version: 16 hex characters (start of the SHA-256 of `data`), or `none` after a removal. Not touched by resetCode. listFriends returns it as optional `photoV`.
 - `fr:device:<ownerId>` — `{ "tokenHash", "claimedAt" }`, the SHA-256 of the active device token. No raw token. No `expirationTtl`.
-- `fr:live:<ownerId>` — that owner's live round, one JSON value, `expirationTtl` of 30 minutes from the last `PUT`. Shot lat/lon live only inside this value. Deleted by `POST /v1/friends/live/stop`, by `PUT` with `finished: true`, and by a follower read that finds the row older than 30 minutes.
+- `fr:live:<ownerId>` — that owner's live round, one JSON value, `expirationTtl` of 30 minutes from the last `PUT`. Live shot lat/lon live inside this value; finished shared rounds carry theirs only in `fr:rounds:` `sh` rows. Deleted by `POST /v1/friends/live/stop`, by `PUT` with `finished: true`, and by a follower read that finds the row older than 30 minutes.
 
 - `fr:push:<ownerId>` — that owner's Expo push token, a plain string. Deleted by `POST /v1/friends/push/remove`.
 - `fr:pushsent:<ownerId>:<roundId>` — `sent`, the one-alert-per-round marker, `expirationTtl` of 7 days.
@@ -515,6 +542,7 @@ ShotTraxx PR #533 `src/domain/friendsApi.ts` returns `FriendsApiResult` on every
 | `unblock(id)` | `POST /v1/friends/unblock` with `{ ownerId }` |
 | `publishRound({ round, share })` | `PUT /v1/friends/rounds`. `share: true` and a round publishes it. `share: false` and `round: null` unshares and deletes the caller's shared rounds. |
 | `fetchRounds()` | `GET /v1/friends/rounds` → `{ rounds }` |
+| `clearRoundShots()` | `POST /v1/friends/rounds/shots/clear` with `{}` → `{ ok, cleared }`. A `404` (Worker not yet deployed) is treated as nothing to clear, and the phone retries later. |
 
 `off` is the phone switch. No request is sent. `todo` is a call the phone has not finished, or a server that is not ready: `unknown_route`, `boards_not_configured`, `guess_limiter_not_configured`. `refused` is every other error: `friend_key_required`, `invalid_body`, `payload_too_large`, `method_not_allowed`, `code_not_found`, `not_friends`, `friend_limit`, `round_limit`, `rate_limited`, `blocked`, and `practice_or_test`.
 
