@@ -168,6 +168,9 @@ function limitForDurableObjectName(name) {
   // The invitee's pending-invite list: its own bucket, so it never eats a live card's read budget.
   if (name.startsWith("ipsginv:")) return SHARED_GAME_READ_LIMIT;
   if (name.startsWith("keysginv:")) return SHARED_GAME_READ_LIMIT;
+  // Side games reads (shared-games.js): their own bucket so polling wagers never uses up a live card's reads.
+  if (name.startsWith("ipsgside:")) return SHARED_GAME_READ_LIMIT;
+  if (name.startsWith("keysgside:")) return SHARED_GAME_READ_LIMIT;
   if (name.startsWith("ipsgwrite:")) return SHARED_GAME_WRITE_LIMIT;
   if (name.startsWith("keysgwrite:")) return SHARED_GAME_WRITE_LIMIT;
   return FRIEND_CODE_GUESS_LIMIT;
