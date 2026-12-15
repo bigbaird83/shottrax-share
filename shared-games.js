@@ -15,6 +15,13 @@
  * read a score or a wager. The one exception is the invitee's invite list
  * (fr:sginv:<ownerId>:<gameId>): game id, time, host name and course only.
  *
+ * Side games (SG-2): the organizer's wager config and each player's opt-in and
+ * confirm live in the same game Durable Object (side_game_* tables). They are
+ * served only by /v1/shared-games/:id/side-games… to players on the game, with
+ * their own reply path. stripWagerKeys still runs on every other route's input
+ * and reply, so no card, share image, Friends Board, feed or live payload
+ * can carry them.
+ *
  * Not deployed. A deploy needs Brian's OK. No new secrets and no new vars.
  */
 import {
@@ -108,6 +115,16 @@ const CREATE_BODY_LIMIT = 8192;
 const STROKE_MIN = 1;
 const STROKE_MAX = 25;
 const HOLE_MAX = 18;
+const SIDE_BODY_LIMIT = 12288;
+const SIDE_CONFIG_MAX_CHARS = 8192;
+const SIDE_CONFIG_MAX_DEPTH = 6;
+const SIDE_CONFIG_MAX_NODES = 400;
+const SIDE_CONFIG_MAX_STRING = 256;
+const SIDE_CONFIG_MAX_ARRAY = 64;
+const SIDE_CONFIG_MAX_KEYS = 64;
+const SIDE_VERSION_MAX = 1_000_000;
+const SIDE_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const SIDE_BAD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 const GAME_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS game (
@@ -179,6 +196,25 @@ const GAME_SCHEMA = [
     pairs_json TEXT NOT NULL,
     rev INTEGER NOT NULL,
     at REAL NOT NULL
+  )`,
+  // Side games (SG-2). One organizer config row, one row per player who has opted in or out,
+  // and the client write ids already applied. Existing game DOs gain the tables on first open.
+  `CREATE TABLE IF NOT EXISTS side_game_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    config_json TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS side_game_player (
+    player_id TEXT PRIMARY KEY,
+    opted_in INTEGER NOT NULL,
+    confirmed_version INTEGER,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS side_game_write (
+    caller_id TEXT NOT NULL,
+    client_write_id TEXT NOT NULL,
+    PRIMARY KEY (caller_id, client_write_id)
   )`,
 ];
 
@@ -263,6 +299,10 @@ export async function handleSharedGames(request, url, env, cors) {
     if (request.method !== "GET") return reply(405, { error: "method_not_allowed" }, cors);
     return readGame(request, env, cors, route.gameId);
   }
+  if (route.kind === "sideGames") {
+    if (request.method !== "GET") return reply(405, { error: "method_not_allowed" }, cors);
+    return readSideGames(request, env, cors, route.gameId);
+  }
   if (request.method !== "POST") return reply(405, { error: "method_not_allowed" }, cors);
   if (route.kind === "invites") return postInvites(request, env, cors, route.gameId);
   if (route.kind === "join") return postJoin(request, env, cors, route.gameId);
@@ -271,6 +311,8 @@ export async function handleSharedGames(request, url, env, cors) {
   if (route.kind === "suggestions") return postSuggestion(request, env, cors, route.gameId);
   if (route.kind === "suggestion") return postSuggestionAction(request, env, cors, route.gameId, route.suggestionId);
   if (route.kind === "pairs") return postPairs(request, env, cors, route.gameId);
+  if (route.kind === "sideConfig") return postSideConfig(request, env, cors, route.gameId);
+  if (route.kind === "sideMe") return postSideMe(request, env, cors, route.gameId);
   return postScore(request, env, cors, route.gameId);
 }
 
@@ -290,6 +332,14 @@ function routeOf(pathname) {
   if (parts.length === 2 && ["scores", "invites", "join", "decline", "suggestions", "pairs"].includes(parts[1])) {
     if (!ID_RE.test(parts[0])) return { kind: "bad" };
     return { kind: parts[1], gameId: parts[0] };
+  }
+  if (parts.length === 2 && parts[1] === "side-games") {
+    if (!ID_RE.test(parts[0])) return { kind: "bad" };
+    return { kind: "sideGames", gameId: parts[0] };
+  }
+  if (parts.length === 3 && parts[1] === "side-games" && (parts[2] === "config" || parts[2] === "me")) {
+    if (!ID_RE.test(parts[0])) return { kind: "bad" };
+    return { kind: parts[2] === "config" ? "sideConfig" : "sideMe", gameId: parts[0] };
   }
   if (parts.length === 3 && parts[1] === "teams") {
     if (!ID_RE.test(parts[0])) return { kind: "bad" };
@@ -390,6 +440,169 @@ async function postPairs(request, env, cors, gameId) {
     ...body.pick,
   });
   return mapPairs(answer, cors);
+}
+
+/**
+ * Side games (SG-2). Their own reply path: wagerReply does not run stripWagerKeys, because
+ * the config legitimately carries wager keys. Only players on the game can read or write.
+ *
+ *   GET  /v1/shared-games/:id/side-games
+ *     → { configVersion, config, organizerId, players: [{ playerId, optedIn, confirmedVersion, updatedAt }] }
+ *       or 404 { error: "no_side_games" } when no config is stored.
+ *   POST /v1/shared-games/:id/side-games/config   (organizer only)
+ *     { config, baseVersion, clientWriteId } → the same body
+ *   POST /v1/shared-games/:id/side-games/me
+ *     { optedIn?, confirmVersion?, playerId?, clientWriteId } → the same body
+ */
+function wagerReply(status, body, cors) {
+  return friendJson(status, body, cors);
+}
+
+async function readSideGames(request, env, cors, gameId) {
+  const ready = await readyCaller(request, env, cors);
+  if (ready.response) return ready.response;
+  const rejected = await rejectGetBody(request, cors);
+  if (rejected) return rejected;
+  const limited = await consumeReadLimit(request, env, ready.friendKey, "keysgside:", "ipsgside:", cors);
+  if (limited) return limited;
+  const access = await accessGame(ready, env, cors, gameId);
+  if (access.response) return access.response;
+  const answer = await gameCall(env, gameId, { op: "sideRead", callerId: ready.caller.ownerId });
+  return mapSide(answer, cors);
+}
+
+async function postSideConfig(request, env, cors, gameId) {
+  const ready = await readyCaller(request, env, cors);
+  if (ready.response) return ready.response;
+  const limited = await consumeReadLimit(request, env, ready.friendKey, "keysgwrite:", "ipsgwrite:", cors);
+  if (limited) return limited;
+  const parsed = await readJsonObject(request, SIDE_BODY_LIMIT, false);
+  if (parsed.error) return bodyError(parsed, cors);
+  const body = normalizeSideConfig(parsed.value);
+  if (body.error) return reply(400, { error: "invalid_body" }, cors);
+  const access = await accessGame(ready, env, cors, gameId);
+  if (access.response) return access.response;
+  const answer = await gameCall(env, gameId, {
+    op: "sideConfig",
+    callerId: ready.caller.ownerId,
+    now: Date.now(),
+    ...body.write,
+  });
+  return mapSide(answer, cors);
+}
+
+async function postSideMe(request, env, cors, gameId) {
+  const ready = await readyCaller(request, env, cors);
+  if (ready.response) return ready.response;
+  const limited = await consumeReadLimit(request, env, ready.friendKey, "keysgwrite:", "ipsgwrite:", cors);
+  if (limited) return limited;
+  const parsed = await readJsonObject(request, SIDE_BODY_LIMIT, false);
+  if (parsed.error) return bodyError(parsed, cors);
+  const body = normalizeSideMe(parsed.value);
+  if (body.error) return reply(400, { error: "invalid_body" }, cors);
+  const access = await accessGame(ready, env, cors, gameId);
+  if (access.response) return access.response;
+  const answer = await gameCall(env, gameId, {
+    op: "sideMe",
+    callerId: ready.caller.ownerId,
+    now: Date.now(),
+    ...body.write,
+  });
+  return mapSide(answer, cors);
+}
+
+function mapSide(answer, cors) {
+  if (answer.ok) return wagerReply(200, answer.side, cors);
+  if (answer.error === "no_side_games") return reply(404, { error: "no_side_games" }, cors);
+  if (answer.error === "stale_version") {
+    return reply(409, { error: "stale_version", configVersion: answer.configVersion }, cors);
+  }
+  if (answer.error === "locked_after_hole_1" || answer.error === "not_opted_in") {
+    return reply(409, { error: answer.error }, cors);
+  }
+  if (answer.error === "forbidden") return reply(403, { error: "forbidden" }, cors);
+  if (answer.error === "invalid_body") return reply(400, { error: "invalid_body" }, cors);
+  if (answer.error === "not_found") return reply(404, { error: "not_found" }, cors);
+  return reply(503, { error: "unavailable" }, cors);
+}
+
+/** A plain JSON object, bounded in size, depth, width and string length. Returns a clean copy or null. */
+export function cleanSideConfig(value) {
+  let nodes = 0;
+  const walk = (node, depth) => {
+    nodes += 1;
+    if (nodes > SIDE_CONFIG_MAX_NODES || depth > SIDE_CONFIG_MAX_DEPTH) return undefined;
+    if (node === null || typeof node === "boolean") return node;
+    if (typeof node === "number") return Number.isFinite(node) ? node : undefined;
+    if (typeof node === "string") return node.length <= SIDE_CONFIG_MAX_STRING ? node : undefined;
+    if (Array.isArray(node)) {
+      if (node.length > SIDE_CONFIG_MAX_ARRAY) return undefined;
+      const out = [];
+      for (const item of node) {
+        const clean = walk(item, depth + 1);
+        if (clean === undefined) return undefined;
+        out.push(clean);
+      }
+      return out;
+    }
+    if (typeof node === "object") {
+      const keys = Object.keys(node);
+      if (keys.length > SIDE_CONFIG_MAX_KEYS) return undefined;
+      const out = {};
+      for (const key of keys) {
+        if (!SIDE_KEY_RE.test(key) || SIDE_BAD_KEYS.has(key)) return undefined;
+        const clean = walk(node[key], depth + 1);
+        if (clean === undefined) return undefined;
+        out[key] = clean;
+      }
+      return out;
+    }
+    return undefined;
+  };
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const clean = walk(value, 1);
+  if (clean === undefined) return null;
+  if (JSON.stringify(clean).length > SIDE_CONFIG_MAX_CHARS) return null;
+  return clean;
+}
+
+function sideVersion(value) {
+  return Number.isInteger(value) && value >= 0 && value <= SIDE_VERSION_MAX;
+}
+
+export function normalizeSideConfig(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return { error: "invalid_body" };
+  if (unknownFields(body, ["config", "baseVersion", "clientWriteId"])) return { error: "invalid_body" };
+  if (typeof body.clientWriteId !== "string" || !ID_RE.test(body.clientWriteId)) return { error: "invalid_body" };
+  if (!Object.hasOwn(body, "baseVersion")) return { error: "invalid_body" };
+  if (body.baseVersion !== null && !sideVersion(body.baseVersion)) return { error: "invalid_body" };
+  const config = cleanSideConfig(body.config);
+  if (!config) return { error: "invalid_body" };
+  return { write: { config, baseVersion: body.baseVersion, clientWriteId: body.clientWriteId } };
+}
+
+export function normalizeSideMe(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return { error: "invalid_body" };
+  if (unknownFields(body, ["optedIn", "confirmVersion", "playerId", "clientWriteId"])) return { error: "invalid_body" };
+  if (typeof body.clientWriteId !== "string" || !ID_RE.test(body.clientWriteId)) return { error: "invalid_body" };
+  const hasOpt = body.optedIn !== undefined;
+  const hasConfirm = body.confirmVersion !== undefined;
+  if (!hasOpt && !hasConfirm) return { error: "invalid_body" };
+  if (hasOpt && typeof body.optedIn !== "boolean") return { error: "invalid_body" };
+  if (hasConfirm && !(Number.isInteger(body.confirmVersion) && body.confirmVersion >= 1 && body.confirmVersion <= SIDE_VERSION_MAX)) {
+    return { error: "invalid_body" };
+  }
+  if (body.playerId !== undefined && (typeof body.playerId !== "string" || !ID_RE.test(body.playerId))) {
+    return { error: "invalid_body" };
+  }
+  return {
+    write: {
+      optedIn: hasOpt ? body.optedIn : null,
+      confirmVersion: hasConfirm ? body.confirmVersion : null,
+      playerId: body.playerId ?? null,
+      clientWriteId: body.clientWriteId,
+    },
+  };
 }
 
 function mapPairs(answer, cors) {
@@ -1269,6 +1482,9 @@ export class SharedGame {
       if (op === "suggest") return gameJson(this.ctx.storage.transactionSync(() => this.#suggest(body)));
       if (op === "resolve") return gameJson(this.ctx.storage.transactionSync(() => this.#resolve(body)));
       if (op === "pairs") return gameJson(this.ctx.storage.transactionSync(() => this.#pairs(body)));
+      if (op === "sideRead") return gameJson(this.#sideRead(body));
+      if (op === "sideConfig") return gameJson(this.ctx.storage.transactionSync(() => this.#sideConfig(body)));
+      if (op === "sideMe") return gameJson(this.ctx.storage.transactionSync(() => this.#sideMe(body)));
     } catch {
       return gameJson({ ok: false, error: "unavailable" });
     }
@@ -1417,6 +1633,123 @@ export class SharedGame {
       pick.rev,
       pick.at,
     );
+  }
+
+  /** The same lock as the app: true once a standing score is posted (an own or host entry, not a bare suggestion). */
+  #hole1Scored() {
+    return this.#sql("SELECT 1 AS n FROM score_history WHERE source IN ('own', 'host') LIMIT 1").length > 0;
+  }
+
+  #sideBody(row) {
+    const config = this.#sql("SELECT config_json, version FROM side_game_config WHERE id = 1");
+    if (config.length !== 1) return null;
+    let parsed;
+    try {
+      parsed = JSON.parse(config[0].config_json);
+    } catch {
+      return null;
+    }
+    const players = this.#sql(
+      "SELECT player_id, opted_in, confirmed_version, updated_at FROM side_game_player ORDER BY player_id",
+    ).map((player) => ({
+      playerId: player.player_id,
+      optedIn: Number(player.opted_in) === 1,
+      confirmedVersion: player.confirmed_version == null ? null : Number(player.confirmed_version),
+      updatedAt: Number(player.updated_at),
+    }));
+    return { configVersion: Number(config[0].version), config: parsed, organizerId: row.organizer_id, players };
+  }
+
+  #sideCurrentVersion() {
+    const rows = this.#sql("SELECT version FROM side_game_config WHERE id = 1");
+    return rows.length === 1 ? Number(rows[0].version) : 0;
+  }
+
+  #sideRead({ callerId }) {
+    const row = this.#gameRow();
+    if (!row) return { ok: false, error: "not_found" };
+    if (!this.#isPlayer(callerId)) return { ok: false, error: "forbidden" };
+    const side = this.#sideBody(row);
+    return side ? { ok: true, side } : { ok: false, error: "no_side_games" };
+  }
+
+  #sideSeen(callerId, clientWriteId) {
+    return this.#sql("SELECT 1 AS n FROM side_game_write WHERE caller_id = ? AND client_write_id = ?", callerId, clientWriteId).length > 0;
+  }
+
+  #sideRemember(callerId, clientWriteId) {
+    this.#run("INSERT INTO side_game_write (caller_id, client_write_id) VALUES (?, ?)", callerId, clientWriteId);
+  }
+
+  /**
+   * Organizer only, and only before any score is posted. baseVersion must equal the stored version
+   * (null when nothing is stored). A write bumps the version and clears every confirm; opt-ins stay.
+   * A repeated clientWriteId from the same caller answers with the standing state and changes nothing.
+   */
+  #sideConfig({ callerId, config, baseVersion, clientWriteId, now }) {
+    const row = this.#gameRow();
+    if (!row) return { ok: false, error: "not_found" };
+    if (!this.#isPlayer(callerId)) return { ok: false, error: "forbidden" };
+    if (row.organizer_id !== callerId) return { ok: false, error: "forbidden" };
+    if (this.#sideSeen(callerId, clientWriteId)) return { ok: true, side: this.#sideBody(row) };
+    if (this.#hole1Scored()) return { ok: false, error: "locked_after_hole_1" };
+    const current = this.#sideCurrentVersion();
+    if ((baseVersion ?? 0) !== current) return { ok: false, error: "stale_version", configVersion: current };
+    this.#run(
+      `INSERT OR REPLACE INTO side_game_config (id, config_json, version, updated_at) VALUES (1, ?, ?, ?)`,
+      JSON.stringify(config),
+      current + 1,
+      now,
+    );
+    this.#run("UPDATE side_game_player SET confirmed_version = NULL, updated_at = ? WHERE confirmed_version IS NOT NULL", now);
+    this.#sideRemember(callerId, clientWriteId);
+    return { ok: true, side: this.#sideBody(row) };
+  }
+
+  /**
+   * The caller's own opt-in and confirm, or the organizer's for a guest. Opt-in is last write wins and
+   * clears a confirm when it turns off. A confirm names the version it saw: another version is stale,
+   * a confirm after hole 1 is locked, and a confirm needs the player to be opted in.
+   */
+  #sideMe({ callerId, optedIn, confirmVersion, playerId, clientWriteId, now }) {
+    const row = this.#gameRow();
+    if (!row) return { ok: false, error: "not_found" };
+    if (!this.#isPlayer(callerId)) return { ok: false, error: "forbidden" };
+    const targetId = playerId ?? callerId;
+    if (targetId !== callerId) {
+      const target = this.#player(targetId);
+      if (row.organizer_id !== callerId || !target || Number(target.guest) !== 1) return { ok: false, error: "forbidden" };
+    }
+    if (this.#sideSeen(callerId, clientWriteId)) {
+      const seen = this.#sideBody(row);
+      return seen ? { ok: true, side: seen } : { ok: false, error: "no_side_games" };
+    }
+    const current = this.#sideCurrentVersion();
+    if (current === 0) return { ok: false, error: "no_side_games" };
+    if (confirmVersion != null && this.#hole1Scored()) return { ok: false, error: "locked_after_hole_1" };
+    if (confirmVersion != null && confirmVersion !== current) {
+      return { ok: false, error: "stale_version", configVersion: current };
+    }
+    const stored = this.#sql("SELECT opted_in, confirmed_version FROM side_game_player WHERE player_id = ?", targetId);
+    let opted = stored.length === 1 ? Number(stored[0].opted_in) === 1 : false;
+    let confirmed = stored.length === 1 && stored[0].confirmed_version != null ? Number(stored[0].confirmed_version) : null;
+    if (optedIn != null) {
+      opted = optedIn;
+      if (!opted) confirmed = null;
+    }
+    if (confirmVersion != null) {
+      if (!opted) return { ok: false, error: "not_opted_in" };
+      confirmed = confirmVersion;
+    }
+    this.#run(
+      `INSERT OR REPLACE INTO side_game_player (player_id, opted_in, confirmed_version, updated_at) VALUES (?, ?, ?, ?)`,
+      targetId,
+      opted ? 1 : 0,
+      confirmed,
+      now,
+    );
+    this.#sideRemember(callerId, clientWriteId);
+    return { ok: true, side: this.#sideBody(row) };
   }
 
   #pairs({ callerId, pickedBy, pairs, rev, at }) {

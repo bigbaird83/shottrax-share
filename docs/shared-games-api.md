@@ -11,6 +11,9 @@ Every call uses the friends `X-Friend-Key`. The caller needs a friend code alrea
 | `GET /v1/shared-games/:gameId` | none | `{ game, scores, pairPick? }` |
 | `POST /v1/shared-games/:gameId/scores` | `{ playerId, hole, strokes, rev, clientWriteId }` | `{ cell }` |
 | `POST /v1/shared-games/:gameId/pairs` | `{ pickedBy, pairs, rev, at }` | `{ pairPick }` |
+| `GET /v1/shared-games/:gameId/side-games` | none | `{ configVersion, config, organizerId, players }` |
+| `POST /v1/shared-games/:gameId/side-games/config` | `{ config, baseVersion, clientWriteId }` | the same body |
+| `POST /v1/shared-games/:gameId/side-games/me` | `{ optedIn?, confirmVersion?, playerId?, clientWriteId }` | the same body |
 | `POST /v1/shared-games/:gameId/invites` | `{ invitees: [{ playerId, friendId, team }], push: { title, body? }, courseId?, courseName? }` | `{ invites: [{ playerId, status }] }` |
 | `POST /v1/shared-games/:gameId/join` | `{ playerId, joinedHole }` | `{ game }` |
 | `POST /v1/shared-games/:gameId/decline` | `{ playerId }` | `{ ok: true }` |
@@ -81,3 +84,16 @@ The write is last-writer-wins, not a compare-and-set: higher `rev` wins, then la
 
 Shape is strict 2v2: exactly two pairs, four distinct ids that are all on the game, unique `fromId`s and `toId`s, `fromId !== toId`. `pickedBy` is `null` or the caller's own member id matching `^[A-Za-z0-9_-]{1,64}$` (the display name `You`, or another player's id, is `400`). `rev` is an integer `0`–`1_000_000`; `at` is a finite number `>= 0`. Unknown fields on the body or on a pair item are `400` `invalid_body`. A caller who is not on the game gets `403` when it exists and `404` when it does not, same as a score write. A block either way between the caller and anyone on the list is `409` `blocked` for both POST and GET, and stores nothing. Pair-pick writes share the score-write limit (240 per key and per IP per hour); over that is `429` `rate_limited`. Storage is one additive `pair_pick` row in the game Durable Object (`CREATE TABLE IF NOT EXISTS` on first open; no wrangler / D1 migration).
 
+## Side games wager store (SG-2)
+
+Not deployed. A deploy needs Brian's OK. No new binding, secret, variable or D1 migration: three additive tables in the game's own Durable Object (`side_game_config`, `side_game_player`, `side_game_write`, `CREATE TABLE IF NOT EXISTS` on first open). Wagers stay in the Durable Object with the game data. There is no game-delete route yet, so nothing removes them.
+
+All three calls need `X-Friend-Key`, a caller on the game, and no block either way with anyone on it (`401` `key_required`, `403` `forbidden`, `404` `not_found`, `409` `blocked`, same as the card). They are the only routes that return wager data, on their own reply path. Every other route still strips the wager keys (`wager`, `wagers`, `sidegame`, `sidegames`, `side_game`, `side_games`, `bet`, `bets`) from its input and its reply, and nothing is written to `BOARDS`, so the card, share image, Friends Board, group feed and live follow never carry them.
+
+The answer body (all three calls, `200`): `{ configVersion, config, organizerId, players: [{ playerId, optedIn, confirmedVersion, updatedAt }] }`. `players` lists only players who have opted in or out, sorted by `playerId`; a player with no row has not opted in. `updatedAt` is epoch milliseconds. `GET` is `404` `{ error: "no_side_games" }` when no config is stored. A body on the `GET` is `400`.
+
+`POST .../config` (organizer only; anyone else is `403`). `config` is a plain JSON object the Worker stores as sent: at most 8192 characters, depth 6, 400 values, 64 keys per object, 64 items per array, strings up to 256 characters, keys `^[A-Za-z0-9_-]{1,64}$`. Anything else is `400` `invalid_body`, and a body over 12 KB is `413`. `baseVersion` is `null` when no config is stored, else the version the client read. Once any standing score is posted (an own or host entry; a bare suggestion does not count) it is `409` `{ error: "locked_after_hole_1" }`. A `baseVersion` that is not the stored version (`0` when none) is `409` `{ error: "stale_version", configVersion }`. A write sets `configVersion` to the stored version plus 1 (the first write is 1) and sets every `confirmedVersion` to null. Opt-ins stay.
+
+`POST .../me`: send `optedIn`, `confirmVersion`, or both (opt in is applied first). `playerId` is optional; only the organizer may send it, and only for a guest on the game (else `403`). With no config stored it is `404` `no_side_games`. `optedIn` is last write wins per player, is not gated by hole 1 (the app decides who may leave or join late), and opting out clears the confirm. `confirmVersion` must be the current version (else `409` `stale_version`), is refused after any standing score (`409` `locked_after_hole_1`, checked first), and needs the player to be opted in (`409` `not_opted_in`).
+
+`clientWriteId` matches the id pattern above and is remembered per caller once a write succeeds. A repeat answers `200` with the standing body and changes nothing, even after the lock. A refused write is not remembered. Config and `me` writes share the score-write limit (240 per key and per IP per hour). Reads have their own bucket (`keysgside:` / `ipsgside:`, 60 an hour), so polling never uses up the card's reads.
