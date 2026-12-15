@@ -669,6 +669,128 @@ describe("shared game wolf picks", () => {
     expect((await post(g, g.a, undo(g, two))).status).toBe(200);
   });
 
+  // Holes 17 and 18 after a score edit. Tee order a, b, c, host (the organizer is host, so neither wolf below is the
+  // organizer). Each of holes 1 to 4 is a lone wolf who wins, 3 against three 4s, so all four are level on 2 points and
+  // the tee wolf, a, has 17. If b's hole 2 then reads 5 instead, b lost it and is alone in last place: 17 is b's.
+  async function levelAfterFour(scoring = "gross", gameId = "w17e") {
+    const g0 = await wolfGame(gameId, scoring);
+    const order = [g0.a, g0.b, g0.c, g0.host].map((p) => p.ownerId);
+    const g = { ...g0, order };
+    await setOrder(g, { order });
+    for (let h = 1; h <= 4; h += 1) {
+      const res = await post(g, who(g, order[h - 1]), lone(g, h, order[h - 1]));
+      expect(res.status, JSON.stringify(res.json)).toBe(200);
+      await scoreHole(g, h, order.map((id) => (id === order[h - 1] ? 3 : 4)));
+    }
+    return g;
+  }
+  const editBsHole2 = (g) => score(g, g.b, g.b.ownerId, 2, 1, 5);
+  const wolfOf17 = (g, id) => ({ hole: 17, wolfId: id, kind: "lone", partnerId: null });
+
+  it("holes 17 and 18: a score edit hands 17 to a new last place, who may undo the old wolf's pick and pick again; the old wolf may not", async () => {
+    const g = await levelAfterFour();
+    const first = await post(g, g.a, lone(g, 17, g.a.ownerId));
+    expect(first.status, JSON.stringify(first.json)).toBe(200);
+    // Before the edit a is the wolf: b is neither wolf nor organizer, so b is 403 on the undo.
+    expect((await post(g, g.b, undo(g, wolfOf17(g, g.a.ownerId)))).status).toBe(403);
+    // b's own hole 2 changes from 3 to 5. b lost that hole, so b is alone in last place and now has 17.
+    const edited = await editBsHole2(g);
+    expect(edited.status, JSON.stringify(edited.json)).toBe(200);
+    // The old wolf, a, is 403 on a pick and on the undo of their own pick, and the organizer cannot name a: wrong_wolf.
+    const oldPick = await post(g, g.a, lone(g, 17, g.a.ownerId));
+    expect([oldPick.status, oldPick.json]).toEqual([403, { error: "forbidden" }]);
+    const oldUndo = await post(g, g.a, undo(g, wolfOf17(g, g.a.ownerId)));
+    expect([oldUndo.status, oldUndo.json]).toEqual([403, { error: "forbidden" }]);
+    const named = await post(g, g.host, lone(g, 17, g.a.ownerId));
+    expect([named.status, named.json.error]).toEqual([409, "wrong_wolf"]);
+    expect((await read(g, g.c)).json.picks.find((row) => row.hole === 17)).toMatchObject({ wolfId: g.a.ownerId, pickedBy: g.a.ownerId });
+    // c is neither. b cannot pick over a's pick (wolf_pick_taken), but can undo it, naming the pick they see, and pick again.
+    expect((await post(g, g.c, undo(g, wolfOf17(g, g.a.ownerId)))).status).toBe(403);
+    const taken = await post(g, g.b, lone(g, 17, g.b.ownerId));
+    expect([taken.status, taken.json.error]).toEqual([409, "wolf_pick_taken"]);
+    const cleared = await post(g, g.b, undo(g, wolfOf17(g, g.a.ownerId)));
+    expect(cleared.status, JSON.stringify(cleared.json)).toBe(200);
+    expect(cleared.json.picks.map((row) => row.hole)).toEqual([1, 2, 3, 4]);
+    const again = await post(g, g.b, lone(g, 17, g.b.ownerId));
+    expect(again.status, JSON.stringify(again.json)).toBe(200);
+    expect(again.json.picks.at(-1)).toMatchObject({ hole: 17, wolfId: g.b.ownerId, pickedBy: g.b.ownerId });
+    // Every phone reads b's pick, and a, no longer the wolf, cannot undo it.
+    expect((await read(g, g.a)).json).toEqual(again.json);
+    expect((await post(g, g.a, undo(g, wolfOf17(g, g.b.ownerId)))).status).toBe(403);
+  });
+
+  it("holes 17 and 18: the organizer's rights do not change when a score edit moves the wolf", async () => {
+    const g = await levelAfterFour("gross", "w17o");
+    expect((await post(g, g.a, lone(g, 17, g.a.ownerId))).status).toBe(200);
+    expect((await editBsHole2(g)).status).toBe(200);
+    // The organizer may undo the old pick, then pick for the new wolf (and still not name anyone else).
+    const cleared = await post(g, g.host, undo(g, wolfOf17(g, g.a.ownerId)));
+    expect(cleared.status, JSON.stringify(cleared.json)).toBe(200);
+    expect((await post(g, g.host, lone(g, 17, g.a.ownerId))).json.error).toBe("wrong_wolf");
+    const made = await post(g, g.host, lone(g, 17, g.b.ownerId));
+    expect(made.status, JSON.stringify(made.json)).toBe(200);
+    expect(made.json.picks.at(-1)).toMatchObject({ hole: 17, wolfId: g.b.ownerId, pickedBy: g.host.ownerId });
+    expect((await post(g, g.host, undo(g, wolfOf17(g, g.b.ownerId)))).status).toBe(200);
+  });
+
+  it("holes 17 and 18: undo after the wolf moved is still hole_scored once the hole has a score, and the pick stays", async () => {
+    const g = await levelAfterFour("gross", "w17h");
+    const first = await post(g, g.a, lone(g, 17, g.a.ownerId));
+    expect((await editBsHole2(g)).status).toBe(200);
+    expect((await score(g, g.c, g.c.ownerId, 17)).status).toBe(200);
+    // The new wolf and the organizer are refused on the score; the old wolf is refused on who they are first.
+    for (const p of [g.b, g.host]) {
+      const res = await post(g, p, undo(g, wolfOf17(g, g.a.ownerId)));
+      expect([res.status, res.json], p.ownerId).toEqual([409, { error: "hole_scored", ...first.json }]);
+    }
+    expect((await post(g, g.a, undo(g, wolfOf17(g, g.a.ownerId)))).status).toBe(403);
+    expect((await read(g, g.c)).json).toEqual(first.json);
+  });
+
+  it("wolf points ignore score suggestions: an open or kept suggestion, or another player's entry, does not move last place; an accepted one does", async () => {
+    const g = await levelAfterFour("gross", "w17s1");
+    const suggest = (id, rev, strokes = 5) =>
+      call("/v1/shared-games/" + g.gameId + "/suggestions", {
+        friend: g.c.friend,
+        body: { suggestionId: id, playerId: g.b.ownerId, hole: 2, strokes, rev },
+      });
+    const resolve = (id, by, action) => call("/v1/shared-games/" + g.gameId + "/suggestions/" + id, { friend: by.friend, body: { action } });
+    // Were b's hole 2 a 5, b would be alone in last place and the wolf of 17. It is not, so a still is.
+    const stillA = async (label) => {
+      const bTry = await post(g, g.b, lone(g, 17, g.b.ownerId));
+      expect([label, bTry.status, bTry.json], label).toEqual([label, 403, { error: "forbidden" }]);
+      const named = await post(g, g.host, lone(g, 17, g.b.ownerId));
+      expect([label, named.status, named.json.error]).toEqual([label, 409, "wrong_wolf"]);
+    };
+    // 1. c suggests b's hole 2 is a 5 (an open suggestion).
+    const open = await suggest("sug1", 1);
+    expect(open.status, JSON.stringify(open.json)).toBe(200);
+    await stillA("open suggestion");
+    // 2. c writes a 5 on b's hole 2 straight to the card: that is stored as a suggestion entry, not b's score.
+    const entry = await score(g, g.c, g.b.ownerId, 2, 1, 5);
+    expect(entry.status, JSON.stringify(entry.json)).toBe(200);
+    expect([entry.json.cell.strokes, entry.json.cell.history.at(-1).source]).toEqual([3, "suggestion"]);
+    await stillA("suggestion entry on the card");
+    // 3. b keeps their own score: the suggestion is closed and nothing moves.
+    expect((await resolve("sug1", g.b, "keep")).status).toBe(200);
+    await stillA("kept suggestion");
+    // The wolf's own pick then lands for a, the tee wolf.
+    expect((await post(g, g.a, lone(g, 17, g.a.ownerId))).status).toBe(200);
+
+    // Contrast, so the check above can fail: when b accepts the suggestion it is b's own score, b is last, and 17 is b's.
+    const h = await levelAfterFour("gross", "w17s2");
+    const sug = await call("/v1/shared-games/" + h.gameId + "/suggestions", {
+      friend: h.c.friend,
+      body: { suggestionId: "sug2", playerId: h.b.ownerId, hole: 2, strokes: 5, rev: 1 },
+    });
+    expect(sug.status, JSON.stringify(sug.json)).toBe(200);
+    expect((await post(h, h.b, lone(h, 17, h.b.ownerId))).status).toBe(403);
+    const accepted = await call("/v1/shared-games/" + h.gameId + "/suggestions/sug2", { friend: h.b.friend, body: { action: "accept" } });
+    expect(accepted.status, JSON.stringify(accepted.json)).toBe(200);
+    expect((await post(h, h.a, lone(h, 17, h.a.ownerId))).status).toBe(403);
+    expect((await post(h, h.b, lone(h, 17, h.b.ownerId))).status).toBe(200);
+  });
+
   it("refuses wolf picks and orders on a game that is not wolf", async () => {
     const g = await wolfGame();
     const host = g.host;

@@ -572,7 +572,9 @@ async function postSideMe(request, env, cors, gameId) {
  *     order from startHole, wrapping). Holes 17 and 18 of an 18-hole round go to the player alone in last
  *     place on wolf points so far (planWolf), worked out here from the stored scores, picks and strokes; no
  *     single last place falls back to the tee order. Only that wolf or the organizer may pick: anyone else
- *     is 403, and a wolfId that is not the derived wolf is 409 wrong_wolf.
+ *     is 403, and a wolfId that is not the derived wolf is 409 wrong_wolf. Undo takes the same caller rule
+ *     (the organizer or the wolf derived now, not the wolf stored with the pick), so a score edit that hands
+ *     17 or 18 to a new last place lets that player undo the old pick and pick again; the old wolf is 403.
  *     409 wolf_order_unset (no tee order yet), wolf_order_mismatch (an order sent with the pick is not the
  *     stored one), wolf_pick_taken (another pick holds the hole), hole_scored (the hole already has a
  *     standing score), each with the stored body; 409 not_wolf.
@@ -2142,6 +2144,17 @@ export class SharedGame {
   }
 
   /**
+   * The wolf of a hole right now: the tee wolf, or on 17 and 18 of an 18-hole round the player alone in last
+   * place on the stored scores. A score edit on an earlier hole can change the 17 and 18 answer, so this is
+   * worked out on every pick and every undo rather than read back from the pick that is stored.
+   */
+  #wolfDerived(game, body, hole) {
+    return wolfLastPlaceHole(body.round, hole)
+      ? wolfForHole({ order: body.order, round: body.round, picks: body.picks, net: game.row.scoring === "net", scoreOf: this.#wolfScoreOf() }, hole)
+      : wolfTeeWolf(body.order, body.round, hole);
+  }
+
+  /**
    * The first pick for a hole wins: a different pick is wolf_pick_taken, the same one is a safe repeat.
    * No pick lands before the organizer has set the tee order. The hole's wolf is worked out here from the
    * stored order, round, strokes, picks and scores (planWolf's rule, including last place on 17 and 18 of 18);
@@ -2162,9 +2175,7 @@ export class SharedGame {
       return { ok: false, error: "invalid_body" };
     }
     const organizer = callerId === game.row.organizer_id;
-    const expected = wolfLastPlaceHole(body.round, hole)
-      ? wolfForHole({ order: body.order, round: body.round, picks: body.picks, net: game.row.scoring === "net", scoreOf: this.#wolfScoreOf() }, hole)
-      : wolfTeeWolf(body.order, body.round, hole);
+    const expected = this.#wolfDerived(game, body, hole);
     if (!organizer && callerId !== expected) return { ok: false, error: "forbidden" };
     if (wolfId !== expected) return { ok: false, error: "wrong_wolf", wolf: body };
     const held = body.picks.find((pick) => pick.hole === hole);
@@ -2188,8 +2199,10 @@ export class SharedGame {
 
   /**
    * Undo (mockup 43): clears the hole's pick while the hole has no standing score. Only the organizer or
-   * the stored pick's wolf, and only the pick the caller saw: another pick there is wolf_pick_taken.
-   * Nothing there is a safe repeat. The tee order stays.
+   * the hole's wolf as derived now (the same rule as a pick), and only the pick the caller saw: another pick
+   * there is wolf_pick_taken. On holes 17 and 18 a score edit on an earlier hole can hand the hole to a new
+   * wolf; that wolf may then undo the previous wolf's pick, who may no longer. Nothing there is a safe
+   * repeat. The tee order stays.
    */
   #wolfClear({ callerId, hole, wolfId, kind, partnerId }) {
     const game = this.#wolfGame(callerId);
@@ -2197,7 +2210,9 @@ export class SharedGame {
     const body = this.#wolfBody();
     const held = body.picks.find((pick) => pick.hole === hole);
     if (!held) return { ok: true, wolf: body };
-    if (callerId !== game.row.organizer_id && callerId !== held.wolfId) return { ok: false, error: "forbidden" };
+    if (callerId !== game.row.organizer_id && callerId !== this.#wolfDerived(game, body, hole)) {
+      return { ok: false, error: "forbidden" };
+    }
     if (held.wolfId !== wolfId || held.kind !== kind || held.partnerId !== (partnerId ?? null)) {
       return { ok: false, error: "wolf_pick_taken", wolf: body };
     }
