@@ -171,6 +171,9 @@ function limitForDurableObjectName(name) {
   // Side games reads (shared-games.js): their own bucket so polling wagers never uses up a live card's reads.
   if (name.startsWith("ipsgside:")) return SHARED_GAME_READ_LIMIT;
   if (name.startsWith("keysgside:")) return SHARED_GAME_READ_LIMIT;
+  // Wolf picks reads (shared-games.js): their own bucket, same budget as the wagers reads.
+  if (name.startsWith("ipsgwolf:")) return SHARED_GAME_READ_LIMIT;
+  if (name.startsWith("keysgwolf:")) return SHARED_GAME_READ_LIMIT;
   if (name.startsWith("ipsgwrite:")) return SHARED_GAME_WRITE_LIMIT;
   if (name.startsWith("keysgwrite:")) return SHARED_GAME_WRITE_LIMIT;
   return FRIEND_CODE_GUESS_LIMIT;

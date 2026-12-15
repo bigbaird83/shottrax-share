@@ -216,11 +216,15 @@ const GAME_SCHEMA = [
     client_write_id TEXT NOT NULL,
     PRIMARY KEY (caller_id, client_write_id)
   )`,
-  // Wolf picks (side games, mockups 42 and 43): the tee order fixed by the first pick and one row per hole.
-  // Existing game DOs gain the tables on first open. Undo deletes the hole's row while it has no score.
+  // Wolf picks (side games, mockups 42, 43 and 44): the tee order the organizer sets (it locks with the first
+  // pick), the round it rotates over, and one row per hole. Existing game DOs gain the tables on first open.
+  // Undo deletes the hole's row while it has no score.
   `CREATE TABLE IF NOT EXISTS wolf_order (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     order_json TEXT NOT NULL,
+    first_hole INTEGER NOT NULL,
+    hole_count INTEGER NOT NULL,
+    start_hole INTEGER NOT NULL,
     at INTEGER NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS wolf_pick (
@@ -315,6 +319,10 @@ export async function handleSharedGames(request, url, env, cors) {
     if (request.method !== "GET") return reply(405, { error: "method_not_allowed" }, cors);
     return readGame(request, env, cors, route.gameId);
   }
+  if (route.kind === "wolfOrder") {
+    if (request.method !== "PUT") return reply(405, { error: "method_not_allowed" }, cors);
+    return putWolfOrder(request, env, cors, route.gameId);
+  }
   if (route.kind === "wolfPicks") {
     if (request.method === "GET") return readWolfPicks(request, env, cors, route.gameId);
     if (request.method === "POST") return postWolfPick(request, env, cors, route.gameId);
@@ -357,6 +365,10 @@ function routeOf(pathname) {
   if (parts.length === 2 && parts[1] === "side-games") {
     if (!ID_RE.test(parts[0])) return { kind: "bad" };
     return { kind: "sideGames", gameId: parts[0] };
+  }
+  if (parts.length === 4 && parts[1] === "side-games" && parts[2] === "wolf-picks" && parts[3] === "order") {
+    if (!ID_RE.test(parts[0])) return { kind: "bad" };
+    return { kind: "wolfOrder", gameId: parts[0] };
   }
   if (parts.length === 3 && parts[1] === "side-games" && parts[2] === "wolf-picks") {
     if (!ID_RE.test(parts[0])) return { kind: "bad" };
@@ -537,17 +549,30 @@ async function postSideMe(request, env, cors, gameId) {
 }
 
 /**
- * Wolf picks (side games, ShotTraxx mockups 42 and 43). One pick per hole of a wolf game, made on the
+ * Wolf picks (side games, ShotTraxx mockups 42, 43 and 44). One pick per hole of a wolf game, made on the
  * organizer's phone or the phone of that hole's wolf. Members only, with the same key, block and access
- * checks as the card. Only these routes return picks.
+ * checks as the card. Only these routes return picks. The caller is always the authenticated member; the
+ * body never says who is asking.
  *
  *   GET  /v1/shared-games/:id/side-games/wolf-picks
- *     → 200 { order: [4 ids] | null, picks: [{ hole, wolfId, kind, partnerId, teed, pickedBy, at }] }
+ *     → 200 { order: [4 ids] | null, round: { firstHole, holeCount, startHole } | null, picks: [...] }
+ *   PUT  /v1/shared-games/:id/side-games/wolf-picks/order   (organizer only)
+ *     { order: [4 ids], firstHole: 1 | 10, holeCount: 9 | 18, startHole? } → the same body as GET
+ *     The tee order, which must be a permutation of the game's four members (else 409
+ *     wolf_order_mismatch), and the round it rotates over. The organizer may set it again until the first
+ *     pick is stored; after that a different order is 409 wolf_order_locked and the same one is 200.
+ *     Anyone else is 403.
  *   POST /v1/shared-games/:id/side-games/wolf-picks
- *     pick:  { order, hole, wolfId, kind: "partner" | "lone" | "beforeTee", partnerId?, teed } → the same body
+ *     pick:  { hole, wolfId, kind: "partner" | "lone" | "beforeTee", partnerId?, teed, order? } → the same body
  *     undo:  { clear: true, hole, wolfId, kind, partnerId? } (the pick being undone) → the same body
- *     409 wolf_pick_taken (another pick holds the hole), wolf_order_mismatch (another tee order is
- *     stored), hole_scored (the hole already has a standing score), each with the stored body; 409 not_wolf.
+ *     The server works out the hole's wolf from the stored order exactly as planWolf does (tee order in play
+ *     order from startHole, wrapping). Only that wolf or the organizer may pick: anyone else is 403, and a
+ *     wolfId that is not the derived wolf is 409 wrong_wolf. Holes 17 and 18 of an 18-hole round go to the
+ *     player alone in last place, which depends on net points the Worker cannot see (no handicaps), so there
+ *     the caller must be the organizer or the wolfId they name (themselves).
+ *     409 wolf_order_unset (no tee order yet), wolf_order_mismatch (an order sent with the pick is not the
+ *     stored one), wolf_pick_taken (another pick holds the hole), hole_scored (the hole already has a
+ *     standing score), each with the stored body; 409 not_wolf.
  *
  * The first pick for a hole wins; the same pick again is 200 with nothing changed. An undo clears the
  * hole only while it has no standing score and only the pick it names; with no pick there it is 200.
@@ -562,6 +587,21 @@ async function readWolfPicks(request, env, cors, gameId) {
   const access = await accessGame(ready, env, cors, gameId);
   if (access.response) return access.response;
   const answer = await gameCall(env, gameId, { op: "wolfRead", callerId: ready.caller.ownerId });
+  return mapWolf(answer, cors);
+}
+
+async function putWolfOrder(request, env, cors, gameId) {
+  const ready = await readyCaller(request, env, cors);
+  if (ready.response) return ready.response;
+  const limited = await consumeReadLimit(request, env, ready.friendKey, "keysgwrite:", "ipsgwrite:", cors);
+  if (limited) return limited;
+  const parsed = await readJsonObject(request, CREATE_BODY_LIMIT, false);
+  if (parsed.error) return bodyError(parsed, cors);
+  const body = normalizeWolfOrder(parsed.value);
+  if (body.error) return reply(400, { error: "invalid_body" }, cors);
+  const access = await accessGame(ready, env, cors, gameId);
+  if (access.response) return access.response;
+  const answer = await gameCall(env, gameId, { op: "wolfOrder", callerId: ready.caller.ownerId, now: Date.now(), ...body.write });
   return mapWolf(answer, cors);
 }
 
@@ -585,7 +625,7 @@ async function postWolfPick(request, env, cors, gameId) {
   return mapWolf(answer, cors);
 }
 
-const WOLF_CONFLICTS = new Set(["wolf_pick_taken", "wolf_order_mismatch", "hole_scored"]);
+const WOLF_CONFLICTS = new Set(["wolf_pick_taken", "wolf_order_mismatch", "wolf_order_locked", "wolf_order_unset", "wrong_wolf", "hole_scored"]);
 
 function mapWolf(answer, cors) {
   if (answer.ok) return reply(200, answer.wolf, cors);
@@ -620,14 +660,50 @@ export function normalizeWolfPick(body) {
     return { clear: { hole: body.hole, wolfId: body.wolfId, kind: body.kind, partnerId } };
   }
   if (unknownFields(body, ["order", "hole", "wolfId", "kind", "partnerId", "teed"])) return { error: "invalid_body" };
-  const { order, hole, wolfId, kind, teed } = body;
-  if (!Array.isArray(order) || order.length !== SHARED_WOLF_PLAYERS) return { error: "invalid_body" };
-  if (!order.every((id) => typeof id === "string" && ID_RE.test(id)) || new Set(order).size !== order.length) return { error: "invalid_body" };
+  const { order = null, hole, wolfId, kind, teed } = body;
+  if (order !== null && !wolfOrderShapeOk(order)) return { error: "invalid_body" };
   if (!wolfPickShapeOk(hole, wolfId, kind, partnerId) || typeof teed !== "boolean") return { error: "invalid_body" };
-  if (!order.includes(wolfId) || (partnerId !== null && !order.includes(partnerId))) return { error: "invalid_body" };
   if (kind === "partner" && !teed) return { error: "invalid_body" };
   if (kind === "beforeTee" && teed) return { error: "invalid_body" };
-  return { pick: { order: [...order], hole, wolfId, kind, partnerId, teed } };
+  return { pick: { order: order === null ? null : [...order], hole, wolfId, kind, partnerId, teed } };
+}
+
+/** Four distinct ids. Whether they are the game's four players is the Durable Object's call (409). */
+function wolfOrderShapeOk(order) {
+  return (
+    Array.isArray(order) &&
+    order.length === SHARED_WOLF_PLAYERS &&
+    order.every((id) => typeof id === "string" && ID_RE.test(id)) &&
+    new Set(order).size === order.length
+  );
+}
+
+/**
+ * The tee order write: { order, firstHole, holeCount, startHole? } and nothing else. firstHole and
+ * holeCount name the round the wolf rotates over (18 holes from 1, or 9 from 1 or from 10), startHole is where
+ * play begins (default firstHole), the same three facts planWolf takes.
+ */
+export function normalizeWolfOrder(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return { error: "invalid_body" };
+  if (unknownFields(body, ["order", "firstHole", "holeCount", "startHole"])) return { error: "invalid_body" };
+  const { order, firstHole, holeCount } = body;
+  if (!wolfOrderShapeOk(order)) return { error: "invalid_body" };
+  if (holeCount !== 9 && holeCount !== 18) return { error: "invalid_body" };
+  if (firstHole !== 1 && !(firstHole === 10 && holeCount === 9)) return { error: "invalid_body" };
+  const startHole = body.startHole ?? firstHole;
+  if (!Number.isInteger(startHole) || startHole < firstHole || startHole > firstHole + holeCount - 1) return { error: "invalid_body" };
+  return { write: { order: [...order], firstHole, holeCount, startHole } };
+}
+
+/** planWolf's tee wolf: the player at (position in play order) mod 4, play order running from startHole and wrapping. */
+export function wolfTeeWolf(order, { firstHole, holeCount, startHole }, hole) {
+  const index = (hole - startHole + holeCount) % holeCount;
+  return order[index % SHARED_WOLF_PLAYERS];
+}
+
+/** True where planWolf hands the hole to the player alone in last place instead (17 and 18 of an 18-hole round). */
+export function wolfLastPlaceHole({ holeCount }, hole) {
+  return holeCount === 18 && (hole === 17 || hole === 18);
 }
 
 function mapSide(answer, cors) {
@@ -1605,6 +1681,7 @@ export class SharedGame {
       if (op === "sideConfig") return gameJson(this.ctx.storage.transactionSync(() => this.#sideConfig(body)));
       if (op === "sideMe") return gameJson(this.ctx.storage.transactionSync(() => this.#sideMe(body)));
       if (op === "wolfRead") return gameJson(this.#wolfRead(body));
+      if (op === "wolfOrder") return gameJson(this.ctx.storage.transactionSync(() => this.#wolfSetOrder(body)));
       if (op === "wolfPick") return gameJson(this.ctx.storage.transactionSync(() => this.#wolfPick(body)));
       if (op === "wolfClear") return gameJson(this.ctx.storage.transactionSync(() => this.#wolfClear(body)));
     } catch {
@@ -1875,13 +1952,16 @@ export class SharedGame {
   }
 
   #wolfBody() {
-    const stored = this.#sql("SELECT order_json FROM wolf_order WHERE id = 1");
+    const stored = this.#sql("SELECT order_json, first_hole, hole_count, start_hole FROM wolf_order WHERE id = 1");
     let order = null;
+    let round = null;
     if (stored.length === 1) {
       try {
         order = JSON.parse(stored[0].order_json);
+        round = { firstHole: Number(stored[0].first_hole), holeCount: Number(stored[0].hole_count), startHole: Number(stored[0].start_hole) };
       } catch {
         order = null;
+        round = null;
       }
     }
     const picks = this.#sql("SELECT * FROM wolf_pick ORDER BY hole").map((row) => ({
@@ -1893,7 +1973,7 @@ export class SharedGame {
       pickedBy: row.picked_by,
       at: Number(row.at),
     }));
-    return { order, picks };
+    return { order, round, picks };
   }
 
   #wolfGame(callerId) {
@@ -1915,21 +1995,63 @@ export class SharedGame {
   }
 
   /**
+   * The tee order (mockup 44). Organizer only; it must be a permutation of the game's four players. The
+   * organizer may set it again until the first pick is stored, then it is locked: the same order is a safe
+   * repeat, another one is wolf_order_locked.
+   */
+  #wolfSetOrder({ callerId, order, firstHole, holeCount, startHole, now }) {
+    const game = this.#wolfGame(callerId);
+    if (game.error) return { ok: false, error: game.error };
+    if (callerId !== game.row.organizer_id) return { ok: false, error: "forbidden" };
+    const body = this.#wolfBody();
+    const memberIds = this.#sql("SELECT player_id FROM player").map((player) => player.player_id);
+    if (memberIds.length !== SHARED_WOLF_PLAYERS || !memberIds.every((id) => order.includes(id))) {
+      return { ok: false, error: "wolf_order_mismatch", wolf: body };
+    }
+    const same =
+      body.order && JSON.stringify(body.order) === JSON.stringify(order) &&
+      body.round.firstHole === firstHole && body.round.holeCount === holeCount && body.round.startHole === startHole;
+    if (same) return { ok: true, wolf: body };
+    if (body.picks.length > 0) return { ok: false, error: "wolf_order_locked", wolf: body };
+    this.#run(
+      "INSERT OR REPLACE INTO wolf_order (id, order_json, first_hole, hole_count, start_hole, at) VALUES (1, ?, ?, ?, ?, ?)",
+      JSON.stringify(order),
+      firstHole,
+      holeCount,
+      startHole,
+      now,
+    );
+    return { ok: true, wolf: this.#wolfBody() };
+  }
+
+  /**
    * The first pick for a hole wins: a different pick is wolf_pick_taken, the same one is a safe repeat.
-   * Only the organizer or the pick's wolf may write. The order must be the game's four players and match
-   * the stored order once one is stored. A hole with a standing score (own or host) takes no pick.
+   * No pick lands before the organizer has set the tee order. The hole's wolf is worked out here from the
+   * stored order (planWolf's rotation); the caller must be that wolf or the organizer, whatever the body says,
+   * and the body's wolfId must match it. On the last-place holes (17 and 18 of 18) the Worker cannot see
+   * net points, so the caller must be the organizer or the wolfId they name. A hole with a standing score
+   * (own or host) takes no pick.
    */
   #wolfPick({ callerId, order, hole, wolfId, kind, partnerId, teed, now }) {
     const game = this.#wolfGame(callerId);
     if (game.error) return { ok: false, error: game.error };
-    const memberIds = this.#sql("SELECT player_id FROM player").map((player) => player.player_id);
-    if (memberIds.length !== SHARED_WOLF_PLAYERS || !memberIds.every((id) => order.includes(id))) {
+    const body = this.#wolfBody();
+    if (!body.order) return { ok: false, error: "wolf_order_unset", wolf: body };
+    if (order && JSON.stringify(body.order) !== JSON.stringify(order)) {
+      return { ok: false, error: "wolf_order_mismatch", wolf: body };
+    }
+    const { firstHole, holeCount } = body.round;
+    if (hole < firstHole || hole > firstHole + holeCount - 1) return { ok: false, error: "invalid_body" };
+    if (!body.order.includes(wolfId) || (partnerId !== null && !body.order.includes(partnerId))) {
       return { ok: false, error: "invalid_body" };
     }
-    if (callerId !== game.row.organizer_id && callerId !== wolfId) return { ok: false, error: "forbidden" };
-    const body = this.#wolfBody();
-    if (body.order && JSON.stringify(body.order) !== JSON.stringify(order)) {
-      return { ok: false, error: "wolf_order_mismatch", wolf: body };
+    const organizer = callerId === game.row.organizer_id;
+    if (wolfLastPlaceHole(body.round, hole)) {
+      if (!organizer && callerId !== wolfId) return { ok: false, error: "forbidden" };
+    } else {
+      const expected = wolfTeeWolf(body.order, body.round, hole);
+      if (!organizer && callerId !== expected) return { ok: false, error: "forbidden" };
+      if (wolfId !== expected) return { ok: false, error: "wrong_wolf", wolf: body };
     }
     const held = body.picks.find((pick) => pick.hole === hole);
     if (held) {
@@ -1937,7 +2059,6 @@ export class SharedGame {
       return same ? { ok: true, wolf: body } : { ok: false, error: "wolf_pick_taken", wolf: body };
     }
     if (this.#wolfHoleScored(hole)) return { ok: false, error: "hole_scored", wolf: body };
-    if (!body.order) this.#run("INSERT INTO wolf_order (id, order_json, at) VALUES (1, ?, ?)", JSON.stringify(order), now);
     this.#run(
       "INSERT INTO wolf_pick (hole, wolf_id, kind, partner_id, teed, picked_by, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
       hole,
