@@ -117,7 +117,7 @@ describe("live board writer secret (B8)", () => {
 
   it("refuses a malformed secret with 400 and writes nothing", async () => {
     const store = kvStore();
-    for (const bad of ["short", "x".repeat(31), "x".repeat(129), "has space".padEnd(40, "x"), "a/b".padEnd(40, "x")]) {
+    for (const bad of ["", "short", "x".repeat(31), "x".repeat(129), "has space".padEnd(40, "x"), "a/b".padEnd(40, "x")]) {
       const res = await call(store, { method: "PUT", body: '{"hole":1}', secret: bad });
       expect(res.status, bad).toBe(400);
     }
@@ -144,5 +144,55 @@ describe("live board writer secret (B8)", () => {
       expect((await call(store, { method: "DELETE", secret })).status).toBe(405);
     }
     expect(store.rows.get(CODE).value).toBe('{"hole":1}');
+  });
+});
+
+describe("live board CORS headers (B4/B8)", () => {
+  const allow = (res) => (res.headers.get("Access-Control-Allow-Headers") ?? "").split(",").map((h) => h.trim().toLowerCase());
+
+  it("the board OPTIONS preflight allows X-Board-Seq and X-Board-Secret and exposes X-Board-Stale", async () => {
+    const store = kvStore();
+    const res = await call(store, { method: "OPTIONS" });
+    expect(allow(res)).toEqual(expect.arrayContaining(["content-type", "x-install-id", "x-board-seq", "x-board-secret"]));
+    expect(res.headers.get("Access-Control-Expose-Headers")).toBe("X-Board-Stale");
+    expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
+  });
+
+  it("a board PUT response lists the same headers, including a stale answer", async () => {
+    const store = kvStore();
+    const ok = await call(store, { method: "PUT", body: '{"hole":2}', secret: SECRET, seq: 2 });
+    expect(ok.status).toBe(200);
+    expect(allow(ok)).toEqual(expect.arrayContaining(["x-board-seq", "x-board-secret"]));
+    expect(ok.headers.get("Access-Control-Expose-Headers")).toBe("X-Board-Stale");
+    const stale = await call(store, { method: "PUT", body: '{"hole":1}', secret: SECRET, seq: 1 });
+    expect(stale.headers.get("X-Board-Stale")).toBe("1");
+    expect(stale.headers.get("Access-Control-Expose-Headers")).toBe("X-Board-Stale");
+    const refused = await call(store, { method: "PUT", body: '{"hole":3}', secret: OTHER, seq: 3 });
+    expect(refused.status).toBe(403);
+    expect(allow(refused)).toEqual(expect.arrayContaining(["x-board-seq", "x-board-secret"]));
+  });
+
+  it("golf and overlay routes keep their CORS as it was", async () => {
+    const store = kvStore();
+    for (const path of ["/golfapi/v2.3/courses/pebble", "/osm/v1/overlay", "/meta/golfapi"]) {
+      const res = await call(store, { method: "OPTIONS", path });
+      expect(allow(res), path).toEqual(["content-type", "x-install-id"]);
+      expect(res.headers.get("Access-Control-Expose-Headers"), path).toBeNull();
+    }
+  });
+
+  it("course report CORS is unchanged", async () => {
+    const store = kvStore();
+    const res = await call(store, { method: "OPTIONS", path: "/v1/course-reports" });
+    expect(allow(res)).toEqual(["content-type", "x-install-id", "authorization"]);
+    expect(res.headers.get("Access-Control-Expose-Headers")).toBeNull();
+  });
+
+  it("entry.js live CORS list matches (used when entry wraps a live response)", async () => {
+    const src = await import("node:fs").then((fs) => fs.readFileSync(new URL("./entry.js", import.meta.url), "utf8"));
+    const fn = src.slice(src.indexOf("function liveCorsHeaders"), src.indexOf("function withLiveCors"));
+    expect(fn).toContain('headers["Access-Control-Allow-Headers"] += ", X-Board-Seq, X-Board-Secret"');
+    expect(fn).toContain('headers["Access-Control-Expose-Headers"] = "X-Board-Stale"');
+    expect(fn).toContain('"Content-Type, X-Install-Id, Authorization"');
   });
 });

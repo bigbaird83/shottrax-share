@@ -5852,12 +5852,24 @@ function boardMeta(raw) {
 }
 __name(boardMeta, "boardMeta");
 __name2(boardMeta, "boardMeta");
+function isBoardCorsPath(pathname) {
+  const segment = pathname.replace(/^\/+/, "").replace(/\/+$/, "");
+  return segment.length > 0 && !segment.includes("/");
+}
+__name(isBoardCorsPath, "isBoardCorsPath");
+__name2(isBoardCorsPath, "isBoardCorsPath");
 function corsHeaders(pathname) {
   const courseReports = isCourseReportPath(pathname);
   const headers = {
     "Access-Control-Allow-Methods": courseReports ? "GET,POST,OPTIONS" : "GET,PUT,OPTIONS",
     "Access-Control-Allow-Headers": courseReports ? "Content-Type, X-Install-Id, Authorization" : "Content-Type, X-Install-Id"
   };
+  // A board is one path segment (/{code}). Board uploads carry X-Board-Seq (B4) and X-Board-Secret (B8),
+  // and a stale upload is answered with X-Board-Stale. Other routes keep their CORS as it was.
+  if (!courseReports && isBoardCorsPath(pathname)) {
+    headers["Access-Control-Allow-Headers"] += ", X-Board-Seq, X-Board-Secret";
+    headers["Access-Control-Expose-Headers"] = "X-Board-Stale";
+  }
   if (!pathname.startsWith("/gca/") && !pathname.startsWith("/golfapi/")) {
     headers["Access-Control-Allow-Origin"] = "*";
   }
