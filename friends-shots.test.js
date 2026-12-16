@@ -376,14 +376,142 @@ describe("friend round shots on shared rounds", () => {
     expect(seen.shotsV).toBeUndefined();
   });
 
-  it("past-round picks are stored without shots", async () => {
-    const { golfer, pal } = await crew("sh-past");
-    const res = await invoke("/v1/friends/past", { method: "PUT", friend: golfer.key, body: { ownerId: pal.ownerId, choice: "10", rounds: [round("p1")] } });
+  const setPast = (who, friend, choice, rounds, ip) =>
+    invoke("/v1/friends/past", { method: "PUT", friend: who.key, body: { ownerId: friend.ownerId, choice, rounds }, ip });
+
+  /** An 18-hole round whose publish body is over 8192 bytes once its shots ride along. */
+  function oversized(id) {
+    const holes = Array.from({ length: 18 }, (_, i) => ({
+      hole: i + 1, score: 11, par: 4, putts: 2,
+      sh: Array.from({ length: 11 }, (_, k) => k === 0 ? [1, 0, 240, 1, 3, 3610000 + i * 500, -9420000, 1234567, -1234567] : k < 9 ? [k + 1, 1, 123, 2, 3, -1234567, 1234567, 1234567, -1234567] : [k + 1, 2, -1, 6]),
+    }));
+    return { ...round(id), gross: 198, toPar: 126, holes };
+  }
+
+  it("a past pick keeps its shots and serves them only to the friend it was given to", async () => {
+    const { golfer, pal, outsider } = await crew("sh-past");
+    await befriend(outsider, golfer);
+    const res = await setPast(golfer, pal, "10", [round("p1")]);
     expect(res.status).toBe(200);
+    expect(res.json).toEqual({ ok: true, shots: true });
     const stored = JSON.parse(kv.get("fr:rounds:" + golfer.ownerId).value)[0];
     expect(stored.to).toEqual([pal.ownerId]);
-    expect(stored.shotsV).toBeUndefined();
-    expect(stored.holes.some((h) => "sh" in h)).toBe(false);
+    expect(stored.shotsV).toBe(1);
+    expect(stored.holes[0].sh).toEqual(H1);
+    const seen = (await fetchRounds(pal)).find((r) => r.id === "p1");
+    expect(seen.shotsV).toBe(1);
+    expect(seen.shotClubs).toEqual(["Dr", "7i", "Putt"]);
+    expect(seen.holes[0].sh).toEqual(H1);
+    expect(seen.holes[1].sh).toEqual(H2);
+    expect("to" in seen).toBe(false);
+    // A friend of the golfer who was not given the pick sees neither the round nor its shots.
+    const otherText = (await invoke("/v1/friends/rounds", { method: "GET", friend: outsider.key })).text;
+    expect(otherText.includes("p1")).toBe(false);
+    expect(otherText.includes("3610000")).toBe(false);
+  });
+
+  it("a past pick's shots go through the publish checks: a bad row refuses the pick, an off round stays off", async () => {
+    const { golfer, pal } = await crew("sh-past-check");
+    const bad = round("p1");
+    bad.holes[0] = { ...bad.holes[0], sh: [[1, 9, 200, 0]] };
+    expect((await setPast(golfer, pal, "10", [bad])).status).toBe(400);
+    expect(kv.has("fr:rounds:" + golfer.ownerId)).toBe(false);
+    const off = { ...plain("p2"), shotsV: 1, shotsOff: true };
+    expect((await setPast(golfer, pal, "10", [off])).status).toBe(200);
+    const seen = (await fetchRounds(pal)).find((r) => r.id === "p2");
+    expect(seen.shotsOff).toBe(true);
+    expect(seen.holes.some((h) => "sh" in h)).toBe(false);
+  });
+
+  it("an oversized past round keeps its scorecard without shot rows; the rest of the pick keeps theirs", async () => {
+    const { golfer, pal } = await crew("sh-past-big");
+    const big = oversized("big1");
+    expect(new TextEncoder().encode(JSON.stringify({ share: true, round: big })).length).toBeGreaterThan(8192);
+    const res = await setPast(golfer, pal, "10", [big, round("p1")]);
+    expect(res.status).toBe(200);
+    const rows = await fetchRounds(pal);
+    const seenBig = rows.find((r) => r.id === "big1");
+    expect(seenBig.gross).toBe(198);
+    expect(seenBig.holes.map((h) => h.score)).toEqual(Array(18).fill(11));
+    expect(seenBig.holes.some((h) => "sh" in h)).toBe(false);
+    expect(seenBig.shotClubs).toBeUndefined();
+    expect(seenBig.shotsOff).toBeUndefined();
+    // Like the phone's fitRoundShots: shotsV stays, so a friend can tell size-dropped from never sent.
+    expect(seenBig.shotsV).toBe(1);
+    expect(JSON.parse(kv.get("fr:rounds:" + golfer.ownerId).value).find((r) => r.id === "big1").shotsV).toBe(1);
+    expect(rows.find((r) => r.id === "p1").holes[0].sh).toEqual(H1);
+  });
+
+  /** 18 holes, 9 shots each plus one more GPS row on `extra` holes, course name padded by `pad`. No ownerId. */
+  function sized(id, extra, pad) {
+    const holes = Array.from({ length: 18 }, (_, i) => ({
+      hole: i + 1, score: 15, par: 4, putts: 2,
+      sh: Array.from({ length: 9 }, (_, k) => k === 0 ? [1, 0, 240, 1, 3, 3610000 + i * 500, -9420000, 1234567, -1234567] : k < 7 ? [k + 1, 1, 123, 2, 3, -1234567, 1234567, 1234567, -1234567] : [k + 1, 2, -1, 6]),
+    }));
+    for (let j = 0; j < extra; j += 1) holes[j].sh.splice(7, 0, [8, 1, 123, 2, 3, -1234567, 1234567, 1234567, -1234567]);
+    for (const h of holes) h.sh.forEach((row, k) => { row[0] = k + 1; });
+    return { id, courseName: "Mock Pines GC" + ".".repeat(pad), playedOn: "2026-12-12", gross: 200, toPar: 128, holes, shotsV: 1, shotClubs: ["Dr", "7i", "Putt"] };
+  }
+  const publishBytes = (r) => new TextEncoder().encode(JSON.stringify({ share: true, round: r })).length;
+
+  it("boundary: a past round of exactly 8192 publish bytes keeps its shots, 8193 drops them", async () => {
+    const { golfer, pal } = await crew("sh-past-edge");
+    const at = sized("e1", 14, 44);
+    const over = sized("e2", 14, 45);
+    expect(publishBytes(at)).toBe(8192);
+    expect(publishBytes(over)).toBe(8193);
+    expect((await setPast(golfer, pal, "10", [at])).status).toBe(200);
+    let seen = (await fetchRounds(pal)).find((r) => r.id === "e1");
+    expect(seen.shotClubs).toEqual(["Dr", "7i", "Putt"]);
+    expect(seen.holes.map((h) => h.sh)).toEqual(at.holes.map((h) => h.sh));
+    expect((await setPast(golfer, pal, "10", [over])).status).toBe(200);
+    seen = (await fetchRounds(pal)).find((r) => r.id === "e2");
+    expect(seen.holes.some((h) => "sh" in h)).toBe(false);
+    expect(seen.shotClubs).toBeUndefined();
+    expect(seen.shotsV).toBe(1);
+    expect(seen.holes.map((h) => h.score)).toEqual(Array(18).fill(15));
+  });
+
+  it("the size is measured on the raw round as sent, not the stored round (which adds ownerId)", async () => {
+    const { golfer, pal } = await crew("sh-past-raw");
+    // Raw publish body exactly 8192. The cleaned round gains ownerId (22 chars), so it would be over 8192.
+    const at = sized("w1", 14, 44);
+    expect(Object.hasOwn(at, "ownerId")).toBe(false);
+    expect(publishBytes(at)).toBe(8192);
+    expect(publishBytes({ ...at, ownerId: golfer.ownerId })).toBeGreaterThan(8192);
+    expect((await setPast(golfer, pal, "10", [at])).status).toBe(200);
+    const seen = (await fetchRounds(pal)).find((r) => r.id === "w1");
+    expect(seen.ownerId).toBe(golfer.ownerId);
+    expect(seen.holes.map((h) => h.sh)).toEqual(at.holes.map((h) => h.sh));
+    expect(seen.shotClubs).toEqual(["Dr", "7i", "Putt"]);
+  });
+
+  it("past picks without shots (older phones, rows already stored) still work", async () => {
+    const { golfer, pal } = await crew("sh-past-old");
+    expect((await setPast(golfer, pal, "10", [plain("p1")])).status).toBe(200);
+    // A row stored by the old Worker, which kept no shots.
+    const rows = JSON.parse(kv.get("fr:rounds:" + golfer.ownerId).value);
+    rows.push({ ...plain("p0"), ownerId: golfer.ownerId, to: [pal.ownerId] });
+    kv.set("fr:rounds:" + golfer.ownerId, { value: JSON.stringify(rows) });
+    const seen = await fetchRounds(pal);
+    expect(seen.map((r) => r.id).sort()).toEqual(["p0", "p1"]);
+    for (const r of seen) {
+      expect(r.shotsV).toBeUndefined();
+      expect(r.holes.map((h) => h.score)).toEqual([4, 5]);
+    }
+  });
+
+  it("a past pick of 100 rounds with shots is one publish and fits the 256 KB body limit", async () => {
+    const { golfer, pal } = await crew("sh-past-all");
+    const ip = "203.0.113.78";
+    const rounds = Array.from({ length: 100 }, (_, i) => ({ ...round("a" + i), playedOn: "2026-0" + (1 + (i % 9)) + "-1" + (i % 10) }));
+    const bytes = new TextEncoder().encode(JSON.stringify({ ownerId: pal.ownerId, choice: "all", rounds })).length;
+    expect(bytes).toBeLessThan(256 * 1024);
+    for (let i = 0; i < 59; i += 1) expect((await clear(golfer, {}, ip)).status).toBe(200);
+    expect((await setPast(golfer, pal, "all", rounds, ip)).status).toBe(200);
+    expect((await clear(golfer, {}, ip)).status).toBe(429);
+    const seen = (await fetchRounds(pal)).filter((r) => r.ownerId === golfer.ownerId);
+    expect(seen.length).toBe(100);
   });
 
   it("an 18-hole round with shots fits the unchanged 8192-byte publish limit", async () => {
