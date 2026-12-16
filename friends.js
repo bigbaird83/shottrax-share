@@ -688,6 +688,10 @@ function readInviteName(raw) {
  * choice is "none", "10", "25" or "all". rounds must fit the choice (all = ROUND_CAP).
  * The stored set is replaced, so a lower choice deletes the rest; "none" deletes the row.
  * Only the caller's own row is written. No call returns a choice, the caller's or the friend's.
+ * Past picks carry shots like a shared round (Brian Baird OK 2026-12-16, 7:55 to 8:19 AM CT):
+ * same fields and checks (sanitizeRound), and a round over the publish limit keeps its scorecard
+ * without shot rows (fitPastRoundShots). 200 { ok: true, shots: true }: shots: true tells the
+ * phone this Worker keeps past-pick shots.
  */
 async function setPastRounds(request, env, cors) {
   const friendKey = readFriendKey(request);
@@ -711,8 +715,7 @@ async function setPastRounds(request, env, cors) {
     const clean = sanitizeRound(round, caller.ownerId);
     if (!clean || seen.has(clean.id)) return friendJson(400, { error: "invalid_body" }, cors);
     seen.add(clean.id);
-    // Past-round picks go without shots in v1 (the phone never sends them; any are left out).
-    stored.push(withoutRoundShots(clean));
+    stored.push(fitPastRoundShots(clean, round));
   }
   if (!(await areFriends(boards, caller.ownerId, ownerId)) || !(await areFriends(boards, ownerId, caller.ownerId))) {
     return friendJson(409, { error: "not_friends" }, cors);
@@ -739,7 +742,19 @@ async function setPastRounds(request, env, cors) {
     next.push({ ...round, to: [ownerId] });
   }
   await saveOwnedRounds(boards, caller.ownerId, next);
-  return friendJson(200, { ok: true }, cors);
+  return friendJson(200, { ok: true, shots: true }, cors);
+}
+
+/**
+ * One past round's shots under the publishRound size rule: when the round alone, sent as a
+ * publish body ({ share: true, round }), would pass PUBLISH_BODY_LIMIT, the shot rows and club
+ * table are dropped and the scorecard is kept (shotsV stays, like the phone's fitRoundShots).
+ * The pick as a whole is never refused for size here; PAST_BODY_LIMIT still caps the body.
+ */
+function fitPastRoundShots(clean, raw) {
+  if (!roundHasShotRows(clean)) return clean;
+  if (byteLength(JSON.stringify({ share: true, round: raw })) <= PUBLISH_BODY_LIMIT) return clean;
+  return { ...withoutRoundShots(clean), ...(clean.shotsV ? { shotsV: clean.shotsV } : {}) };
 }
 
 /** Take one friend off every past round. A past round left with no audience is dropped. */
