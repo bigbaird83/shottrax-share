@@ -43,6 +43,18 @@ The app PUTs its board to `/{code}` with an `X-Board-Seq` header: a positive int
 
 KV is eventually consistent, so two uploads seconds apart that reach different locations could both land. The phone sends from one place, so in practice the seq check sees its own last write.
 
+## Live board writer secret
+
+The app makes a random writer secret when it makes the board code, keeps it on the phone, and sends it on every board PUT in an `X-Board-Secret` header (32 to 128 characters of `A-Z a-z 0-9 _ -`). Never in the URL or the body. The Worker stores only `sha256("shottrax-board-writer-v1:" + secret)` as `wh` in the board's KV metadata, next to `seq`, and never logs or returns either.
+
+- A board with a stored hash takes a PUT only with the matching secret. No secret or a wrong one is `403` `{ "error": "board_locked" }` and writes nothing. This check runs before the seq check.
+- A board with no stored hash (a board from before this change, or one written only by an old app) is open as before. The first PUT that carries a secret claims it, and from then on it is locked. A second secret cannot re-claim a claimed board.
+- A malformed `X-Board-Secret` is `400` `bad secret` and writes nothing.
+- Reads (`GET /{code}` and the `/s/{code}` page) never need the secret.
+- `DELETE` on a board key is `405` as before; there is no board delete route to protect.
+
+Why the claim rule: an unclaimed board can already be overwritten by anyone who knows the code, so letting the first secret claim it is no weaker than today, and it locks the board as soon as the owner's updated app writes. Boards expire 7 days after their last write, so a lost secret (app deleted mid-round) only strands that one board until then.
+
 ## Live board web page
 
 `GET /s/{code}` is an HTML page anyone can open in a browser, no app needed (`live-page.js`). The ShotTraxx™ app shares this link for a live board. The page renders the board stored at `{code}` in `BOARDS` on the Worker, so Messages and WhatsApp previews show the course and score (`Live · Greystone CC` / `E thru 2 · On hole 3`). Then it polls `GET /{code}` every 8 s until the round is final. Scores only: no map, and the page never asks for location.

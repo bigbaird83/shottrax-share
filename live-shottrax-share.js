@@ -5804,6 +5804,24 @@ async function handleCourseReports(request, url, env, cors) {
 }
 __name(handleCourseReports, "handleCourseReports");
 __name2(handleCourseReports, "handleCourseReports");
+var BOARD_SECRET_HEADER = "X-Board-Secret";
+var BAD_BOARD_SECRET = { bad: true };
+var BOARD_SECRET_HASH_PREFIX = "shottrax-board-writer-v1:";
+function readBoardSecret(request) {
+  const raw = request.headers.get(BOARD_SECRET_HEADER);
+  if (raw == null) return null;
+  return /^[A-Za-z0-9_-]{32,128}$/.test(raw) ? raw : BAD_BOARD_SECRET;
+}
+__name(readBoardSecret, "readBoardSecret");
+__name2(readBoardSecret, "readBoardSecret");
+function sameHex(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+__name(sameHex, "sameHex");
+__name2(sameHex, "sameHex");
 var BOARD_SEQ_HEADER = "X-Board-Seq";
 var BAD_BOARD_SEQ = -1;
 function readBoardSeq(request) {
@@ -5829,16 +5847,29 @@ function boardMeta(raw) {
   const out = {};
   if (!raw || typeof raw !== "object") return out;
   if (Number.isSafeInteger(raw.seq) && raw.seq > 0) out.seq = raw.seq;
+  if (typeof raw.wh === "string" && /^[0-9a-f]{64}$/.test(raw.wh)) out.wh = raw.wh;
   return out;
 }
 __name(boardMeta, "boardMeta");
 __name2(boardMeta, "boardMeta");
+function isBoardCorsPath(pathname) {
+  const segment = pathname.replace(/^\/+/, "").replace(/\/+$/, "");
+  return segment.length > 0 && !segment.includes("/");
+}
+__name(isBoardCorsPath, "isBoardCorsPath");
+__name2(isBoardCorsPath, "isBoardCorsPath");
 function corsHeaders(pathname) {
   const courseReports = isCourseReportPath(pathname);
   const headers = {
     "Access-Control-Allow-Methods": courseReports ? "GET,POST,OPTIONS" : "GET,PUT,OPTIONS",
     "Access-Control-Allow-Headers": courseReports ? "Content-Type, X-Install-Id, Authorization" : "Content-Type, X-Install-Id"
   };
+  // A board is one path segment (/{code}). Board uploads carry X-Board-Seq (B4) and X-Board-Secret (B8),
+  // and a stale upload is answered with X-Board-Stale. Other routes keep their CORS as it was.
+  if (!courseReports && isBoardCorsPath(pathname)) {
+    headers["Access-Control-Allow-Headers"] += ", X-Board-Seq, X-Board-Secret";
+    headers["Access-Control-Expose-Headers"] = "X-Board-Stale";
+  }
   if (!pathname.startsWith("/gca/") && !pathname.startsWith("/golfapi/")) {
     headers["Access-Control-Allow-Origin"] = "*";
   }
@@ -5910,12 +5941,23 @@ var worker_default = {
       if (seq === BAD_BOARD_SEQ) {
         return new Response("bad seq", { status: 400, headers: cors });
       }
+      const secret = readBoardSecret(request);
+      if (secret === BAD_BOARD_SECRET) {
+        return new Response("bad secret", { status: 400, headers: cors });
+      }
       const body = await request.text();
       if (!body || body.length > 2e4) {
         return new Response("bad body", { status: 400, headers: cors });
       }
       const stored = await readBoardRow(env.BOARDS, key);
       const meta = boardMeta(stored.metadata);
+      // B8: a board with a stored writer hash takes writes only with its secret. 403 before
+      // the seq check, so a stranger learns nothing about the board's seq.
+      let writerHash = null;
+      if (secret != null) writerHash = await sha256Hex(BOARD_SECRET_HASH_PREFIX + secret);
+      if (meta.wh && (writerHash == null || !sameHex(writerHash, meta.wh))) {
+        return golfJson(403, { error: "board_locked" }, cors);
+      }
       // B4: an older upload (a reconnect retry that lost the race) never replaces a newer board.
       // 200 with the stored board, so the phone marks it sent and stops retrying.
       if (seq != null && meta.seq != null && seq < meta.seq && stored.value) {
@@ -5925,6 +5967,8 @@ var worker_default = {
       }
       const nextMeta = { ...meta };
       if (seq != null) nextMeta.seq = seq;
+      // Legacy boards (no hash): the first PUT that carries a secret claims the board.
+      if (!meta.wh && writerHash != null) nextMeta.wh = writerHash;
       const opts = { expirationTtl: ttl };
       // Old apps send no seq: the stored seq (if any) is kept, and boards that never had one stay metadata-free.
       if (Object.keys(nextMeta).length) opts.metadata = nextMeta;

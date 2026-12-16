@@ -3981,7 +3981,8 @@ describe("shottrax-share worker", () => {
     expect(options.headers.get("Access-Control-Allow-Headers")).toBe("Content-Type, X-Install-Id, Authorization");
     const boardOptions = await invoke(`${ORIGIN}/round1`, { method: "OPTIONS" });
     expect(boardOptions.headers.get("Access-Control-Allow-Methods")).toBe("GET,PUT,OPTIONS");
-    expect(boardOptions.headers.get("Access-Control-Allow-Headers")).toBe("Content-Type, X-Install-Id");
+    // Board preflight also allows the B4 seq and B8 writer-secret headers.
+    expect(boardOptions.headers.get("Access-Control-Allow-Headers")).toBe("Content-Type, X-Install-Id, X-Board-Seq, X-Board-Secret");
   });
 
   it("stores a malformed shown display instead of rejecting the report", async () => {

@@ -185,6 +185,12 @@ function liveCorsHeaders(pathname) {
       ? "Content-Type, X-Install-Id, Authorization"
       : "Content-Type, X-Install-Id",
   };
+  // Same board CORS as live-shottrax-share.js: one path segment is a board.
+  const boardSegment = pathname.replace(/^\/+/, "").replace(/\/+$/, "");
+  if (!courseReports && boardSegment.length > 0 && !boardSegment.includes("/")) {
+    headers["Access-Control-Allow-Headers"] += ", X-Board-Seq, X-Board-Secret";
+    headers["Access-Control-Expose-Headers"] = "X-Board-Stale";
+  }
   if (!pathname.startsWith("/gca/") && !pathname.startsWith("/golfapi/")) {
     headers["Access-Control-Allow-Origin"] = "*";
   }
