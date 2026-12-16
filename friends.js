@@ -754,8 +754,7 @@ async function setPastRounds(request, env, cors) {
 function fitPastRoundShots(clean, raw) {
   if (!roundHasShotRows(clean)) return clean;
   if (byteLength(JSON.stringify({ share: true, round: raw })) <= PUBLISH_BODY_LIMIT) return clean;
-  const { shotsV, ...rest } = withoutRoundShots(clean);
-  return { ...rest, shotsV };
+  return { ...withoutRoundShots(clean), ...(clean.shotsV ? { shotsV: clean.shotsV } : {}) };
 }
 
 /** Take one friend off every past round. A past round left with no audience is dropped. */
