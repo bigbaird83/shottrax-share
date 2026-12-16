@@ -2,11 +2,11 @@
 
 Cloudflare Worker for ShotTraxx live boards and the course paint cache. It also proxies golf course vendor reads so the phone never holds a vendor key, and it fetches OpenStreetMap golf overlays once per location so phones do not call Overpass themselves.
 
-Live boards stay `GET` / `PUT` on a single path segment in the `BOARDS` KV namespace. Paint cache keys start with `id:` or `name:`. Keys that start with `osm:`, `gq:`, `gapi:`, `gqueue:`, `gca:`, `cr:`, or `fr:` are reserved, and so is any key that starts with `v1`.
+Live boards stay `GET` / `PUT` on a single path segment in the `BOARDS` KV namespace. Paint cache keys start with `id:` or `name:`. Keys that start with `osm:`, `gq:`, `gapi:`, `gqueue:`, `gca:`, `cr:`, `fr:`, or `lg:` are reserved, and so is any key that starts with `v1`.
 
 If `env.BOARDS` is not bound, board routes, overlay lookups, golfapi reads, and GCA course reads (`courses/{id}`, `courses/{id}/green-centers`) return `503` `{ "error": "boards_not_configured" }` instead of throwing. GCA search still proxies without that namespace.
 
-Auto-deploy on merge to `main` is off. A deploy is a manual `npx wrangler deploy`, and Brian approves it. That command uses the wrangler version pinned in `package.json`. The Workers Builds check fails immediately on every branch other than `main`. That failure is a Cloudflare branch-build setting, not a problem in this repo. After the manual deploy, verify with the Magnolia curl below.
+Auto-deploy on merge to `main` is off. A deploy is a manual `npx wrangler deploy`, and Brian approves it. Before deploying, run `npm run predeploy`: it fails if `fr:` or `lg:` is missing from `RESERVED_BOARD_PREFIXES` in `live-shottrax-share.js`, or if the board route no longer rejects reserved keys with 400. `npm run deploy` runs that check first; `npx wrangler deploy` does not. That command uses the wrangler version pinned in `package.json`. The Workers Builds check fails immediately on every branch other than `main`. That failure is a Cloudflare branch-build setting, not a problem in this repo. After the manual deploy, verify with the Magnolia curl below.
 
 ## Boards KV
 
