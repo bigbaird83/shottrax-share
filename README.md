@@ -32,6 +32,17 @@ Lookup allows 8 guesses per friend key and 24 per IP hash per 60 minutes. The 8-
 
 This is not deployed. A deploy is still a manual `npx wrangler deploy` approved by Brian. The change adds the `v4-shared-game` migration only. It does not add a secret or a `[vars]` entry.
 
+## Live board uploads
+
+The app PUTs its board to `/{code}` with an `X-Board-Seq` header: a positive integer that only goes up for that board (the phone uses `max(now in ms, last seq + 1)`). The Worker keeps the latest seq in the board's KV metadata (`{ "seq" }`) and:
+
+- an upload with a lower seq than the stored one is ignored: `200` with the stored board and `X-Board-Stale: 1`, so the phone marks it sent and stops retrying (a reconnect retry that lost the race never rolls a board back);
+- the same seq or a higher one replaces the board, as before;
+- an upload with no `X-Board-Seq` (apps from before the reconnect retry) is accepted as before and keeps any stored seq; a board that never had a seq is stored with no metadata;
+- a malformed `X-Board-Seq` (not 1 to 16 digits, zero, or above 2^53 - 1) is `400` `bad seq` and writes nothing.
+
+KV is eventually consistent, so two uploads seconds apart that reach different locations could both land. The phone sends from one place, so in practice the seq check sees its own last write.
+
 ## Live board web page
 
 `GET /s/{code}` is an HTML page anyone can open in a browser, no app needed (`live-page.js`). The ShotTraxx™ app shares this link for a live board. The page renders the board stored at `{code}` in `BOARDS` on the Worker, so Messages and WhatsApp previews show the course and score (`Live · Greystone CC` / `E thru 2 · On hole 3`). Then it polls `GET /{code}` every 8 s until the round is final. Scores only: no map, and the page never asks for location.
