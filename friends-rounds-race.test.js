@@ -281,6 +281,61 @@ describe("one owner's rounds: writes at nearly the same time never overwrite eac
     expect(ids(golfer)).toEqual(["after_wait"]);
   });
 
+  it("the lease is free right after every kind of write to the owner's rounds", async () => {
+    const golfer = await mint("lease-free");
+    const pal = await mint("lease-free-pal");
+    await befriend(pal, golfer);
+    const stub = env.FRIEND_GUESSES.get(env.FRIEND_GUESSES.idFromName("rlock:" + golfer.ownerId));
+    const probe = "00000000-0000-4000-8000-00000000f4ee";
+    const leaseFree = async () => {
+      const got = await stub.fetch("https://friend-guess.internal/rounds-lease", { method: "POST", body: JSON.stringify({ op: "lease", token: probe, ms: 1000 }) }).then((r) => r.json());
+      if (got.ok === true) await stub.fetch("https://friend-guess.internal/rounds-lease", { method: "POST", body: JSON.stringify({ op: "release", token: probe }) });
+      return got.ok === true;
+    };
+    const writes = [
+      ["publish", () => share(golfer, shotRound("w1"))],
+      ["delete", () => invoke("/v1/friends/rounds/delete", { friend: golfer.key, body: { ids: ["w1"] } })],
+      ["past pick", () => invoke("/v1/friends/past", { method: "PUT", friend: golfer.key, body: { ownerId: pal.ownerId, choice: "10", rounds: [round("p1", { playedOn: "2026-05-02" })] } })],
+      ["shots clear", () => invoke("/v1/friends/rounds/shots/clear", { friend: golfer.key, body: {} })],
+      ["publish at the cap (evicts)", async () => {
+        const planted = Array.from({ length: 100 }, (_, index) => round("c" + index));
+        kv.set("fr:rounds:" + golfer.ownerId, { value: JSON.stringify(planted) });
+        return share(golfer, round("c100"));
+      }],
+      ["remove", () => invoke("/v1/friends/remove", { friend: golfer.key, body: { ownerId: pal.ownerId } })],
+      ["unshare all", () => invoke("/v1/friends/rounds", { method: "PUT", friend: golfer.key, body: { share: false, round: null } })],
+    ];
+    for (const [name, run] of writes) {
+      const res = await run();
+      expect(res.status, name).toBe(200);
+      expect(await leaseFree(), name + ": lease free afterward").toBe(true);
+    }
+    // And an immediate second write is not held up by a lease the first one kept.
+    const started = Date.now();
+    expect((await share(golfer, round("again"))).status).toBe(200);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it("at the cap, eviction drops only the oldest shared round and leaves the other rounds' shots intact", async () => {
+    const golfer = await mint("evict-shots");
+    const planted = Array.from({ length: 100 }, (_, index) => ({
+      ...shotRound("s" + index),
+      playedOn: index === 12 ? "2025-03-01" : "2026-12-12",
+    }));
+    kv.set("fr:rounds:" + golfer.ownerId, { value: JSON.stringify(planted) });
+    const res = await share(golfer, shotRound("s100"));
+    expect(res.status).toBe(200);
+    expect(res.json).toEqual({ ok: true, id: "s100", evicted: ["s12"] });
+    const rows = stored(golfer);
+    expect(rows).toHaveLength(100);
+    expect(rows.some((item) => item.id === "s12")).toBe(false);
+    for (const item of rows) {
+      expect(item.shotsV, item.id).toBe(1);
+      expect(item.shotClubs, item.id).toEqual(["Dr", "Putt"]);
+      expect(item.holes[0].sh, item.id).toEqual(H1);
+    }
+  });
+
   it("the lease object: one holder at a time, expiry, and only the holder frees it", async () => {
     const stub = env.FRIEND_GUESSES.get(env.FRIEND_GUESSES.idFromName("rlock:" + "A".repeat(22)));
     const lease = (op) => stub.fetch("https://friend-guess.internal/rounds-lease", { method: "POST", body: JSON.stringify(op) }).then((r) => r.json());
