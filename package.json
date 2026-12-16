@@ -3,7 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "vitest run"
+    "test": "vitest run",
+    "predeploy": "node scripts/predeploy-check.mjs",
+    "deploy": "wrangler deploy"
   },
   "devDependencies": {
     "vitest": "^5.0.2",
