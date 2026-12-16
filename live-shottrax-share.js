@@ -5804,6 +5804,35 @@ async function handleCourseReports(request, url, env, cors) {
 }
 __name(handleCourseReports, "handleCourseReports");
 __name2(handleCourseReports, "handleCourseReports");
+var BOARD_SEQ_HEADER = "X-Board-Seq";
+var BAD_BOARD_SEQ = -1;
+function readBoardSeq(request) {
+  const raw = request.headers.get(BOARD_SEQ_HEADER);
+  if (raw == null) return null;
+  const text = raw.trim();
+  if (!/^[0-9]{1,16}$/.test(text)) return BAD_BOARD_SEQ;
+  const seq = Number(text);
+  return Number.isSafeInteger(seq) && seq > 0 ? seq : BAD_BOARD_SEQ;
+}
+__name(readBoardSeq, "readBoardSeq");
+__name2(readBoardSeq, "readBoardSeq");
+async function readBoardRow(boards, key) {
+  if (typeof boards.getWithMetadata === "function") {
+    const row = await boards.getWithMetadata(key);
+    return { value: row && row.value != null ? row.value : null, metadata: row ? row.metadata : null };
+  }
+  return { value: await boards.get(key), metadata: null };
+}
+__name(readBoardRow, "readBoardRow");
+__name2(readBoardRow, "readBoardRow");
+function boardMeta(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object") return out;
+  if (Number.isSafeInteger(raw.seq) && raw.seq > 0) out.seq = raw.seq;
+  return out;
+}
+__name(boardMeta, "boardMeta");
+__name2(boardMeta, "boardMeta");
 function corsHeaders(pathname) {
   const courseReports = isCourseReportPath(pathname);
   const headers = {
@@ -5877,11 +5906,29 @@ var worker_default = {
       return new Response(body, { headers: { ...cors, "Content-Type": "application/json" } });
     }
     if (request.method === "PUT") {
+      const seq = readBoardSeq(request);
+      if (seq === BAD_BOARD_SEQ) {
+        return new Response("bad seq", { status: 400, headers: cors });
+      }
       const body = await request.text();
       if (!body || body.length > 2e4) {
         return new Response("bad body", { status: 400, headers: cors });
       }
-      await env.BOARDS.put(key, body, { expirationTtl: ttl });
+      const stored = await readBoardRow(env.BOARDS, key);
+      const meta = boardMeta(stored.metadata);
+      // B4: an older upload (a reconnect retry that lost the race) never replaces a newer board.
+      // 200 with the stored board, so the phone marks it sent and stops retrying.
+      if (seq != null && meta.seq != null && seq < meta.seq && stored.value) {
+        return new Response(stored.value, {
+          headers: { ...cors, "Content-Type": "application/json", "X-Board-Stale": "1" }
+        });
+      }
+      const nextMeta = { ...meta };
+      if (seq != null) nextMeta.seq = seq;
+      const opts = { expirationTtl: ttl };
+      // Old apps send no seq: the stored seq (if any) is kept, and boards that never had one stay metadata-free.
+      if (Object.keys(nextMeta).length) opts.metadata = nextMeta;
+      await env.BOARDS.put(key, body, opts);
       return new Response(body, { headers: { ...cors, "Content-Type": "application/json" } });
     }
     return new Response("no", { status: 405, headers: cors });
