@@ -310,7 +310,7 @@ describe("invite name and past rounds", () => {
       }
     }
     const set = await setPast(owner, friend, "10", []);
-    expect(set.json).toEqual({ ok: true });
+    expect(set.json).toEqual({ ok: true, shots: true });
     expect((await invoke("/v1/friends/past", { method: "GET", friend: friend.key })).status).toBe(405);
   });
 
