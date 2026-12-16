@@ -11,7 +11,8 @@
  * Block is quiet for the blocked person. Unblock deletes only the caller's
  * block. Block requires a friendship and stores the block row before it
  * deletes that friendship. Remove and block delete only the caller's shared
- * rounds. One fr:rounds: value holds an owner's rounds. One fr:friends:
+ * rounds. One fr:rounds: value holds an owner's rounds, and every write to it runs
+ * under that owner's rounds lease (FriendGuessLimiter rlock:<ownerId>). One fr:friends:
  * value is that owner's list. A pending request row is the string "pending"
  * and has no display name or created time. A quiet-block send writes
  * fr:out:<sender>:<recipient> = pending for that sender's outgoing list
@@ -97,6 +98,18 @@ const PHOTOS_BODY_LIMIT = 1024;
 export const OWN_PHOTO_NONE = "none";
 const OWN_PHOTO_VERSION_RE = /^[0-9a-f]{16}$/;
 const ROUND_TTL_SECONDS = 365 * 24 * 60 * 60;
+// Every write to an owner's one fr:rounds: value (a read, a change, a put) runs under a
+// short lease held in the FriendGuessLimiter object named rlock:<ownerId>, so two writes
+// for one owner never interleave and one cannot overwrite the other's change.
+export const ROUNDS_LEASE_MS = 10 * 1000;
+// Longer than one lease: a holder that died is waited out rather than refused.
+export const ROUNDS_LEASE_WAIT_MS = 15 * 1000;
+const ROUNDS_LEASE_POLL_MAX_MS = 200;
+const ROUNDS_LEASE_SCHEMA = `CREATE TABLE IF NOT EXISTS rounds_lease (
+  id INTEGER PRIMARY KEY,
+  token TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+)`;
 /**
  * Friend round shots (Brian Baird OK 2026-12-13, 11:25 to 11:55 PM CT): a shared finished round
  * may carry its shots in the compact v1 form ShotTraxx sends (src/domain/friendRoundShots.ts).
@@ -202,6 +215,18 @@ export class FriendGuessLimiter {
       return doJson({ error: "invalid_body" }, 400);
     }
     const now = Number.isFinite(body && body.now) ? body.now : Date.now();
+    // rlock: objects hold an owner's rounds lease and nothing else; no other object takes lease calls.
+    if (this.#isRoundsLock()) {
+      if (body && (body.op === "lease" || body.op === "release") && validLeaseToken(body.token)) {
+        if (body.op === "release") {
+          this.ctx.storage.transactionSync(() => this.#releaseSync(body.token));
+          return doJson({ ok: true });
+        }
+        if (!Number.isInteger(body.ms) || body.ms < 1 || body.ms > 60 * 1000) return doJson({ error: "invalid_body" }, 400);
+        return doJson(this.ctx.storage.transactionSync(() => this.#leaseSync(body.token, now, body.ms)));
+      }
+      return doJson({ error: "invalid_body" }, 400);
+    }
     if (body && body.op === "attempt") {
       // Read, compare, and increment stay inside this synchronous transaction.
       const result = this.ctx.storage.transactionSync(() => this.#attemptSync(now));
@@ -232,6 +257,32 @@ export class FriendGuessLimiter {
 
   #ensure() {
     this.ctx.storage.sql.exec(GUESS_SCHEMA);
+  }
+
+  #isRoundsLock() {
+    const name = this.ctx && this.ctx.id && typeof this.ctx.id.name === "string" ? this.ctx.id.name : "";
+    return name.startsWith("rlock:");
+  }
+
+  /** Read, compare and take the lease in one synchronous transaction. Free, expired, or ours: taken. */
+  #leaseSync(token, now, ms) {
+    this.ctx.storage.sql.exec(ROUNDS_LEASE_SCHEMA);
+    const rows = this.ctx.storage.sql.exec("SELECT token, expires_at FROM rounds_lease WHERE id = 1").toArray();
+    if (rows.length > 0 && rows[0].token !== token && Number(rows[0].expires_at) > now) {
+      return { ok: false, waitMs: Math.max(1, Number(rows[0].expires_at) - now) };
+    }
+    this.ctx.storage.sql.exec(
+      "INSERT INTO rounds_lease (id, token, expires_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET token = excluded.token, expires_at = excluded.expires_at",
+      token,
+      now + ms,
+    );
+    return { ok: true };
+  }
+
+  /** Only the holder's own token frees the lease; a lease another writer took after expiry is left alone. */
+  #releaseSync(token) {
+    this.ctx.storage.sql.exec(ROUNDS_LEASE_SCHEMA);
+    this.ctx.storage.sql.exec("DELETE FROM rounds_lease WHERE id = 1 AND token = ?", token);
   }
 
   #attemptSync(now, count = 1) {
@@ -719,27 +770,79 @@ async function setPastRounds(request, env, cors) {
   }
   const limited = await consumeIpAction(request, env, "ippub:", cors);
   if (limited) return limited;
-  const owned = await loadOwnedRounds(boards, caller.ownerId);
-  const resolved = await chargeAndResolveRounds(request, env, friendKey, boards, caller.ownerId, stored, owned);
-  for (let i = 0; i < stored.length; i += 1) stored[i] = resolved[i];
-  // Past rounds live in the owner's one fr:rounds: value with a private
-  // audience (to: ownerIds). First this friend is taken off every past round,
-  // which deletes rounds no one else was given, then the new pick is added.
-  // A round already shared the normal way is visible to every friend and is not touched.
-  const next = withoutAudience(await loadOwnedRounds(boards, caller.ownerId), ownerId);
-  for (const round of stored) {
-    const index = next.findIndex((item) => item.id === round.id);
-    if (index >= 0) {
-      const current = next[index];
-      if (!Array.isArray(current.to)) continue;
-      next[index] = { ...round, to: [...current.to, ownerId] };
-      continue;
+  return withOwnedRoundsLock(env, caller.ownerId, cors, async () => {
+    const owned = await loadOwnedRounds(boards, caller.ownerId);
+    const resolved = await chargeAndResolveRounds(request, env, friendKey, boards, caller.ownerId, stored, owned);
+    for (let i = 0; i < stored.length; i += 1) stored[i] = resolved[i];
+    // Past rounds live in the owner's one fr:rounds: value with a private
+    // audience (to: ownerIds). First this friend is taken off every past round,
+    // which deletes rounds no one else was given, then the new pick is added.
+    // A round already shared the normal way is visible to every friend and is not touched.
+    const next = withoutAudience(await loadOwnedRounds(boards, caller.ownerId), ownerId);
+    for (const round of stored) {
+      const index = next.findIndex((item) => item.id === round.id);
+      if (index >= 0) {
+        const current = next[index];
+        if (!Array.isArray(current.to)) continue;
+        next[index] = { ...round, to: [...current.to, ownerId] };
+        continue;
+      }
+      if (next.length >= ROUND_CAP) return friendJson(409, { error: "round_limit" }, cors);
+      next.push({ ...round, to: [ownerId] });
     }
-    if (next.length >= ROUND_CAP) return friendJson(409, { error: "round_limit" }, cors);
-    next.push({ ...round, to: [ownerId] });
+    await saveOwnedRounds(boards, caller.ownerId, next);
+    return friendJson(200, { ok: true }, cors);
+  });
+}
+
+function validLeaseToken(value) {
+  return typeof value === "string" && /^[0-9a-f-]{36}$/.test(value);
+}
+
+/**
+ * Run fn while holding the owner's rounds lease (rlock:<ownerId>), then free it.
+ * Nothing is read from or written to KV until the lease is held.
+ * No lease within ROUNDS_LEASE_WAIT_MS: 503 rounds_busy (Retry-After 2) and fn does not run,
+ * unless options.whenBusy is "run" (remove and block). With no FRIEND_GUESSES binding, fn runs
+ * with no lease, as before: publish, remove and fetch never needed the limiter without an IP.
+ */
+async function withOwnedRoundsLock(env, ownerId, cors, fn, options = {}) {
+  const ns = guessNamespace(env);
+  if (!ns) return fn();
+  const stub = ns.get(ns.idFromName("rlock:" + ownerId));
+  const call = async (op) => {
+    const response = await stub.fetch("https://friend-guess.internal/rounds-lease", { method: "POST", body: JSON.stringify(op) });
+    return response.json();
+  };
+  const token = crypto.randomUUID();
+  const started = Date.now();
+  let pause = 10;
+  let held = false;
+  for (;;) {
+    const answer = await call({ op: "lease", token, ms: ROUNDS_LEASE_MS });
+    if (answer && answer.ok === true) {
+      held = true;
+      break;
+    }
+    if (Date.now() - started >= ROUNDS_LEASE_WAIT_MS) break;
+    const waitMs = Number.isFinite(answer && answer.waitMs) ? answer.waitMs : pause;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(pause, waitMs)));
+    pause = Math.min(pause * 2, ROUNDS_LEASE_POLL_MAX_MS);
   }
-  await saveOwnedRounds(boards, caller.ownerId, next);
-  return friendJson(200, { ok: true }, cors);
+  if (!held) {
+    if (options.whenBusy === "run") return fn();
+    return friendJson(503, { error: "rounds_busy" }, cors, { "Retry-After": "2" });
+  }
+  try {
+    return await fn();
+  } finally {
+    // A lost release only costs the next writer one lease (ROUNDS_LEASE_MS); the answer stands.
+    try {
+      await call({ op: "release", token });
+    } catch {
+      // Ignored on purpose.
+    }
+  }
 }
 
 /** Take one friend off every past round. A past round left with no audience is dropped. */
@@ -780,11 +883,17 @@ function pastChoiceLimit(choice) {
   return null;
 }
 
-/** After remove or block: the other side's past rounds given to the caller are taken back too. */
-async function deletePastRoundsFor(boards, ownerId, friendId) {
-  const rounds = await loadOwnedRounds(boards, ownerId);
-  if (!rounds.some((round) => Array.isArray(round.to) && round.to.includes(friendId))) return;
-  await saveOwnedRounds(boards, ownerId, withoutAudience(rounds, friendId));
+/**
+ * After remove or block: the other side's past rounds given to the caller are taken back too.
+ * Runs under that owner's rounds lease. Remove and block must not fail on a busy lease, so when
+ * none is had within ROUNDS_LEASE_WAIT_MS (longer than one lease) this still runs, as before.
+ */
+async function deletePastRoundsFor(env, boards, ownerId, friendId) {
+  await withOwnedRoundsLock(env, ownerId, null, async () => {
+    const rounds = await loadOwnedRounds(boards, ownerId);
+    if (!rounds.some((round) => Array.isArray(round.to) && round.to.includes(friendId))) return;
+    await saveOwnedRounds(boards, ownerId, withoutAudience(rounds, friendId));
+  }, { whenBusy: "run" });
 }
 
 async function sendRequest(request, env, cors) {
@@ -937,8 +1046,8 @@ async function blockPerson(request, env, cors) {
   // Only this friend loses access. Normal shared rounds reach friends through the
   // friend list, so ending the friendship already ends access; the caller's rounds
   // stay for everyone else. Past picks given to this one person are taken back both ways.
-  await deletePastRoundsFor(boards, caller.ownerId, ownerId);
-  await deletePastRoundsFor(boards, ownerId, caller.ownerId);
+  await deletePastRoundsFor(env, boards, caller.ownerId, ownerId);
+  await deletePastRoundsFor(env, boards, ownerId, caller.ownerId);
   return friendJson(200, { ok: true }, cors);
 }
 
@@ -967,8 +1076,8 @@ async function removeFriend(request, env, cors) {
   // Only this friend loses access. Normal shared rounds reach friends through the
   // friend list, so ending the friendship already ends access; the caller's rounds
   // stay for everyone else. Past picks given to this one person are taken back both ways.
-  await deletePastRoundsFor(boards, caller.ownerId, ownerId);
-  await deletePastRoundsFor(boards, ownerId, caller.ownerId);
+  await deletePastRoundsFor(env, boards, caller.ownerId, ownerId);
+  await deletePastRoundsFor(env, boards, ownerId, caller.ownerId);
   return friendJson(200, { ok: true }, cors);
 }
 
@@ -989,38 +1098,42 @@ async function publishRound(request, env, cors) {
   if (share === false && round === null) {
     const limited = await consumeIpAction(request, env, "ippub:", cors);
     if (limited) return limited;
-    await deleteOwnedRounds(boards, caller.ownerId);
-    return friendJson(200, { ok: true }, cors);
+    return withOwnedRoundsLock(env, caller.ownerId, cors, async () => {
+      await deleteOwnedRounds(boards, caller.ownerId);
+      return friendJson(200, { ok: true }, cors);
+    });
   }
   if (share !== true || round == null || typeof round !== "object" || Array.isArray(round)) {
     return friendJson(400, { error: "invalid_body" }, cors);
   }
   const clean = sanitizeRound(round, caller.ownerId);
   if (!clean) return friendJson(400, { error: "invalid_body" }, cors);
-  const existing = await loadOwnedRounds(boards, caller.ownerId);
-  const [stored] = await chargeAndResolveRounds(request, env, friendKey, boards, caller.ownerId, [clean], existing);
-  const index = existing.findIndex((item) => item.id === stored.id);
-  const evicted = [];
-  if (index >= 0) existing[index] = stored;
-  else {
-    // At the cap, a new id takes the place of the oldest normal shared round.
-    // Past picks are never dropped to make room: when every stored round is a
-    // past pick, the new round is refused with round_limit and nothing changes.
-    while (existing.length >= ROUND_CAP) {
-      const drop = oldestSharedRoundIndex(existing);
-      if (drop < 0) return friendJson(409, { error: "round_limit" }, cors);
-      evicted.push(existing[drop].id);
-      existing.splice(drop, 1);
+  return withOwnedRoundsLock(env, caller.ownerId, cors, async () => {
+    const existing = await loadOwnedRounds(boards, caller.ownerId);
+    const [stored] = await chargeAndResolveRounds(request, env, friendKey, boards, caller.ownerId, [clean], existing);
+    const index = existing.findIndex((item) => item.id === stored.id);
+    const evicted = [];
+    if (index >= 0) existing[index] = stored;
+    else {
+      // At the cap, a new id takes the place of the oldest normal shared round.
+      // Past picks are never dropped to make room: when every stored round is a
+      // past pick, the new round is refused with round_limit and nothing changes.
+      while (existing.length >= ROUND_CAP) {
+        const drop = oldestSharedRoundIndex(existing);
+        if (drop < 0) return friendJson(409, { error: "round_limit" }, cors);
+        evicted.push(existing[drop].id);
+        existing.splice(drop, 1);
+      }
+      existing.push(stored);
     }
-    existing.push(stored);
-  }
-  const limited = await consumeIpAction(request, env, "ippub:", cors);
-  if (limited) return limited;
-  await friendPut(boards, friendKvKey("rounds", caller.ownerId), JSON.stringify(existing), {
-    expirationTtl: ROUND_TTL_SECONDS,
+    const limited = await consumeIpAction(request, env, "ippub:", cors);
+    if (limited) return limited;
+    await friendPut(boards, friendKvKey("rounds", caller.ownerId), JSON.stringify(existing), {
+      expirationTtl: ROUND_TTL_SECONDS,
+    });
+    if (evicted.length > 0) return friendJson(200, { ok: true, id: stored.id, evicted }, cors);
+    return friendJson(200, { ok: true, id: stored.id }, cors);
   });
-  if (evicted.length > 0) return friendJson(200, { ok: true, id: stored.id, evicted }, cors);
-  return friendJson(200, { ok: true, id: stored.id }, cors);
 }
 
 /**
@@ -1059,12 +1172,14 @@ async function deleteRounds(request, env, cors) {
   if (!caller) return friendJson(401, { error: "friend_key_required" }, cors);
   const limited = await consumeIpAction(request, env, "ippub:", cors);
   if (limited) return limited;
-  const drop = new Set(body.ids);
-  const existing = await loadOwnedRounds(boards, caller.ownerId);
-  const kept = existing.filter((round) => !drop.has(round.id));
-  const removed = existing.length - kept.length;
-  if (removed > 0) await saveOwnedRounds(boards, caller.ownerId, kept);
-  return friendJson(200, { ok: true, removed }, cors);
+  return withOwnedRoundsLock(env, caller.ownerId, cors, async () => {
+    const drop = new Set(body.ids);
+    const existing = await loadOwnedRounds(boards, caller.ownerId);
+    const kept = existing.filter((round) => !drop.has(round.id));
+    const removed = existing.length - kept.length;
+    if (removed > 0) await saveOwnedRounds(boards, caller.ownerId, kept);
+    return friendJson(200, { ok: true, removed }, cors);
+  });
 }
 
 /**
@@ -1085,14 +1200,16 @@ async function clearRoundShots(request, env, cors) {
   if (!caller) return friendJson(401, { error: "friend_key_required" }, cors);
   const limited = await consumeIpAction(request, env, "ippub:", cors);
   if (limited) return limited;
-  const existing = await loadOwnedRounds(boards, caller.ownerId);
-  let cleared = 0;
-  const next = existing.map((round) => {
-    if (roundHasShotRows(round)) cleared += 1;
-    return { ...withoutRoundShots(round), shotsV: ROUND_SHOTS_VERSION, shotsOff: true };
+  return withOwnedRoundsLock(env, caller.ownerId, cors, async () => {
+    const existing = await loadOwnedRounds(boards, caller.ownerId);
+    let cleared = 0;
+    const next = existing.map((round) => {
+      if (roundHasShotRows(round)) cleared += 1;
+      return { ...withoutRoundShots(round), shotsV: ROUND_SHOTS_VERSION, shotsOff: true };
+    });
+    if (next.length > 0) await saveOwnedRounds(boards, caller.ownerId, next);
+    return friendJson(200, { ok: true, cleared }, cors);
   });
-  if (next.length > 0) await saveOwnedRounds(boards, caller.ownerId, next);
-  return friendJson(200, { ok: true, cleared }, cors);
 }
 
 function roundHasShotRows(round) {
