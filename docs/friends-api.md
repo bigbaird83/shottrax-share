@@ -342,11 +342,11 @@ Publish when sharing is on:
 
 `round` uses the shared-round allowlist. The Worker sets `ownerId` from the friend key. A client `ownerId` must match that id or the body is `invalid_body`. The same `id` replaces the previous round and refreshes the 365-day TTL on that owner's one round-list value.
 
-An owner can store 100 shared rounds. A new `id` past that cap is `409` `{ "error": "round_limit" }` and stores nothing. Replacing an existing `id` is still allowed at the cap. The cap is checked before the per-IP publish limit, so a full list returns `round_limit` rather than `rate_limited`.
+An owner can store 100 rounds (`ROUND_CAP`), shared and past picks together. A new `id` past that cap drops the owner's oldest normal shared round (earliest `playedOn`; on a tie, the one stored first) and stores the new one. The `200` body then lists what was dropped: `{ "ok": true, "id": "<round id>", "evicted": ["<round id>"] }`. Past picks (rounds with a private `to` audience) are never dropped this way. When every stored round is a past pick, a new `id` is `409` `{ "error": "round_limit" }` and nothing changes: the owner's explicit picks for a friend win over a new share, and the phone keeps the round to retry after picks change. Replacing an existing `id` is always allowed at the cap and drops nothing. The cap is checked before the per-IP publish limit, so a list full of past picks returns `round_limit` rather than `rate_limited`. Brian Baird approved dropping the oldest shared round on Dec 16, 2026 (8:38 AM CT).
 
 When `CF-Connecting-IP` is present, publish and unshare share a limit of 60 calls per IP hash per 60 minutes. That counter is a separate `FriendGuessLimiter` object whose name starts with `ippub:`. It is not the code-guess counter. A missing limiter fails closed with `guess_limiter_not_configured` and does not write. No IP header skips this limit. `invalid_body` does not consume one of the 60. Over the limit is `429` `{ "error": "rate_limited" }` and `Retry-After`.
 
-`200` `{ "ok": true, "id": "<round id>" }`
+`200` `{ "ok": true, "id": "<round id>" }`, plus `"evicted"` when the cap dropped a round.
 
 Unshare and delete:
 
