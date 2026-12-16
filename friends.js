@@ -1015,15 +1015,40 @@ async function publishRound(request, env, cors) {
   const existing = await loadOwnedRounds(boards, caller.ownerId);
   const [stored] = await chargeAndResolveRounds(request, env, friendKey, boards, caller.ownerId, [clean], existing);
   const index = existing.findIndex((item) => item.id === stored.id);
+  const evicted = [];
   if (index >= 0) existing[index] = stored;
-  else if (existing.length >= ROUND_CAP) return friendJson(409, { error: "round_limit" }, cors);
-  else existing.push(stored);
+  else {
+    // At the cap, a new id takes the place of the oldest normal shared round.
+    // Past picks are never dropped to make room: when every stored round is a
+    // past pick, the new round is refused with round_limit and nothing changes.
+    while (existing.length >= ROUND_CAP) {
+      const drop = oldestSharedRoundIndex(existing);
+      if (drop < 0) return friendJson(409, { error: "round_limit" }, cors);
+      evicted.push(existing[drop].id);
+      existing.splice(drop, 1);
+    }
+    existing.push(stored);
+  }
   const limited = await consumeIpAction(request, env, "ippub:", cors);
   if (limited) return limited;
   await friendPut(boards, friendKvKey("rounds", caller.ownerId), JSON.stringify(existing), {
     expirationTtl: ROUND_TTL_SECONDS,
   });
+  if (evicted.length > 0) return friendJson(200, { ok: true, id: stored.id, evicted }, cors);
   return friendJson(200, { ok: true, id: stored.id }, cors);
+}
+
+/**
+ * The normal shared round (no past-pick audience) with the earliest playedOn; on a tie,
+ * the one stored first. -1 when every round is a past pick.
+ */
+function oldestSharedRoundIndex(rounds) {
+  let oldest = -1;
+  for (let i = 0; i < rounds.length; i += 1) {
+    if (Array.isArray(rounds[i].to)) continue;
+    if (oldest < 0 || rounds[i].playedOn < rounds[oldest].playedOn) oldest = i;
+  }
+  return oldest;
 }
 
 /**

@@ -1799,22 +1799,89 @@ describe("friend codes", () => {
     expect(kv.has(`fr:friend:${other.ownerId}:${caller.ownerId}`)).toBe(true);
   });
 
-  it("caps shared rounds at 100 per owner", async () => {
+  it("caps shared rounds at 100 per owner: a new id past the cap drops the oldest shared round", async () => {
     const caller = await mint("cap-rounds");
     for (let i = 0; i < 100; i += 1) {
-      const published = await putRound(caller.key, baseRound({ id: `r${i}` }));
-      expect(published.status, `round ${i}`).toBe(200);
+      const published = await putRound(caller.key, baseRound({ id: "r" + i }));
+      expect(published.status, "round " + i).toBe(200);
+      expect(published.json).toEqual({ ok: true, id: "r" + i });
     }
     expect(storedRounds(caller.ownerId)).toHaveLength(100);
     expect(rows("fr:rounds:")).toEqual([roundsKey(caller.ownerId)]);
+    // Same playedOn for all 100: the one stored first (r0) goes.
     const over = await putRound(caller.key, baseRound({ id: "r100" }));
+    expect(over.status).toBe(200);
+    expect(over.json).toEqual({ ok: true, id: "r100", evicted: ["r0"] });
+    expect(storedRounds(caller.ownerId)).toHaveLength(100);
+    expect(hasRound(caller.ownerId, "r100")).toBe(true);
+    expect(hasRound(caller.ownerId, "r0")).toBe(false);
+    // Replacing an id already stored never drops anything.
+    const replaced = await putRound(caller.key, baseRound({ id: "r1", gross: 70 }));
+    expect(replaced.status).toBe(200);
+    expect(replaced.json).toEqual({ ok: true, id: "r1" });
+    expect(storedRounds(caller.ownerId).find((round) => round.id === "r1").gross).toBe(70);
+    expect(storedRounds(caller.ownerId)).toHaveLength(100);
+  });
+
+  it("at the cap, the shared round with the earliest playedOn goes, not the first stored", async () => {
+    const caller = await mint("cap-oldest");
+    const planted = Array.from({ length: 100 }, (_, index) => baseRound({ id: "p" + index, playedOn: "2026-10-20" }));
+    planted[57] = baseRound({ id: "p57", playedOn: "2025-04-02" });
+    kv.set(roundsKey(caller.ownerId), { value: JSON.stringify(planted) });
+    const over = await putRound(caller.key, baseRound({ id: "fresh", playedOn: "2026-12-01" }));
+    expect(over.status).toBe(200);
+    expect(over.json).toEqual({ ok: true, id: "fresh", evicted: ["p57"] });
+    const ids = storedRounds(caller.ownerId).map((round) => round.id);
+    expect(ids).toHaveLength(100);
+    expect(ids).not.toContain("p57");
+    expect(ids).toContain("p0");
+    expect(ids).toContain("fresh");
+  });
+
+  it("at the cap, past picks are never dropped: the oldest normal shared round goes", async () => {
+    const caller = await mint("cap-past");
+    const friend = await mint("cap-past-friend");
+    await befriend(friend, caller);
+    // 99 old past picks for one friend, and one normal shared round that is newer than all of them.
+    const planted = Array.from({ length: 99 }, (_, index) => ({
+      ...baseRound({ id: "past" + index, playedOn: "2024-01-01" }),
+      to: [friend.ownerId],
+    }));
+    planted.push(baseRound({ id: "shared_new", playedOn: "2026-11-30" }));
+    kv.set(roundsKey(caller.ownerId), { value: JSON.stringify(planted) });
+    const over = await putRound(caller.key, baseRound({ id: "next", playedOn: "2026-12-01" }));
+    expect(over.status).toBe(200);
+    expect(over.json).toEqual({ ok: true, id: "next", evicted: ["shared_new"] });
+    const stored = storedRounds(caller.ownerId);
+    expect(stored).toHaveLength(100);
+    expect(stored.filter((round) => Array.isArray(round.to))).toHaveLength(99);
+    expect(stored.every((round) => round.id !== "shared_new")).toBe(true);
+    // The friend still sees every past pick and the new round, and not the dropped one.
+    const seen = await fetchRounds(friend.key);
+    const seenIds = seen.json.rounds.map((round) => round.id);
+    expect(seenIds).toContain("next");
+    expect(seenIds).not.toContain("shared_new");
+    expect(seenIds.filter((id) => id.startsWith("past"))).toHaveLength(99);
+  });
+
+  it("at the cap with only past picks stored, a new round is refused with round_limit and nothing changes", async () => {
+    const caller = await mint("cap-allpast");
+    const friend = await mint("cap-allpast-friend");
+    await befriend(friend, caller);
+    const planted = Array.from({ length: 100 }, (_, index) => ({
+      ...baseRound({ id: "past" + index, playedOn: "2024-01-01" }),
+      to: [friend.ownerId],
+    }));
+    kv.set(roundsKey(caller.ownerId), { value: JSON.stringify(planted) });
+    const before = kv.get(roundsKey(caller.ownerId)).value;
+    const over = await putRound(caller.key, baseRound({ id: "next" }));
     expect(over.status).toBe(409);
     expect(over.json).toEqual({ error: "round_limit" });
-    expect(storedRounds(caller.ownerId)).toHaveLength(100);
-    expect(hasRound(caller.ownerId, "r100")).toBe(false);
-    const replaced = await putRound(caller.key, baseRound({ id: "r0", gross: 70 }));
-    expect(replaced.status).toBe(200);
-    expect(storedRounds(caller.ownerId).find((round) => round.id === "r0").gross).toBe(70);
+    expect(kv.get(roundsKey(caller.ownerId)).value).toBe(before);
+    // Publishing one of the past picks the normal way is a replace, so it is still allowed.
+    const promoted = await putRound(caller.key, baseRound({ id: "past3", playedOn: "2024-01-01" }));
+    expect(promoted.status).toBe(200);
+    expect(promoted.json).toEqual({ ok: true, id: "past3" });
     expect(storedRounds(caller.ownerId)).toHaveLength(100);
   });
 
@@ -1934,11 +2001,15 @@ describe("friend codes", () => {
     expect(hasRound(fresh.ownerId, "no_limiter")).toBe(false);
   });
 
-  it("a full round list is rejected before the publish IP limit", async () => {
+  it("a round list full of past picks is rejected before the publish IP limit", async () => {
     const filler = await mint("ord-fill");
     const caller = await mint("ord-full");
     const ip = "198.51.100.40";
-    const planted = Array.from({ length: 100 }, (_, index) => baseRound({ id: `planted_${index}` }));
+    // Past picks are never dropped at the cap, so this list has no room for a new id.
+    const planted = Array.from({ length: 100 }, (_, index) => ({
+      ...baseRound({ id: "planted_" + index }),
+      to: [filler.ownerId],
+    }));
     kv.set(roundsKey(caller.ownerId), { value: JSON.stringify(planted) });
     for (let i = 0; i < 60; i += 1) {
       const published = await invoke("/v1/friends/rounds", {
