@@ -303,6 +303,51 @@ describe("GCA replacement Worker", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it("rural ZIP search uses gca:zcta:v1 centroid when no index row carries that postal code", async () => {
+    // Packed gca:zcta:v1 records (12 bytes LE each: uint32 zip, int32 lat*1e6, int32 lng*1e6), sorted by zip.
+    const packZcta = (recs) => {
+      const buf = Buffer.alloc(recs.length * 12);
+      [...recs].sort((a, b) => a[0] - b[0]).forEach(([zip, lat, lng], i) => {
+        buf.writeUInt32LE(zip, i * 12);
+        buf.writeInt32LE(Math.round(lat * 1e6), i * 12 + 4);
+        buf.writeInt32LE(Math.round(lng * 1e6), i * 12 + 8);
+      });
+      return buf.toString("base64");
+    };
+    const zcta = packZcta([
+      [71929, 34.303737, -93.159556], // Bismarck, AR (rural)
+      [2138, 42.379637, -71.135152], // Cambridge, MA
+    ]);
+    // OpenGolf-style rows: no postal codes at all, so only the ZCTA centroid can locate these ZIPs.
+    const rows = [
+      ["local:opengolf:uuid-bismarck-a", "Bismarck Golf Club", "", "Bismarck", "AR", "US", "", 34.31, -93.17],
+      ["local:opengolf:uuid-bismarck-b", "Lake Degray Golf Course", "", "Arkadelphia", "AR", "US", "", 34.25, -93.1],
+      ["local:opengolf:uuid-cambridge", "Cambridge Area Course", "", "Cambridge", "MA", "US", "", 42.38, -71.12],
+      // Same 3-digit SCF as 71929 but ~150 km away: must not surface through the SCF fallback.
+      ["local:opengolf:uuid-far-719", "Far Away SCF 719 Course", "", "Somewhere", "AR", "US", "71901", 35.6, -93.2],
+      // > 40 mi from 02138.
+      ["local:opengolf:uuid-far-ma", "Far Away Massachusetts Course", "", "Springfield", "MA", "US", "", 42.1, -72.59],
+    ];
+    const boards = makeKv({
+      "gca:index:v1:all": JSON.stringify({ v: 1, builtAt: "2026-12-19T15:00:00Z", rows }),
+      "gca:idmap:v1": JSON.stringify(SAMPLE_IDMAP),
+      "gca:osm-greens:v1": JSON.stringify(SAMPLE_OSM_GREENS),
+      "gca:zcta:v1": JSON.stringify({ v: 1, builtAt: "2026-12-19T15:00:00Z", records: 2, packedBytes: 24, b64: zcta }),
+    });
+    const env = makeEnv({ BOARDS: boards });
+    const ids = async (q) => {
+      const res = await entry.fetch(new Request(`https://shottrax-share.example/gca/v1/courses?q=${q}`), env, { waitUntil() {} });
+      expect(res.status).toBe(200);
+      return (await res.json()).data.map((r) => r.id);
+    };
+
+    const rural = await ids("71929");
+    expect(rural).toEqual(["local:opengolf:uuid-bismarck-a", "local:opengolf:uuid-bismarck-b"]);
+
+    const urban = await ids("02138");
+    expect(urban).toEqual(["local:opengolf:uuid-cambridge"]);
+  });
+
   it("does not cache empty search index if own flips before KV upload", async () => {
     const emptyBoards = makeKv({});
     const env = makeEnv({ BOARDS: emptyBoards });

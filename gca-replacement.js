@@ -172,6 +172,17 @@ function normalizeText(s) {
     .trim();
 }
 
+const tokenDfCache = new WeakMap();
+function tokenDfFor(rows) {
+  let df = tokenDfCache.get(rows);
+  if (!df) {
+    df = new Map();
+    for (const r of rows) for (const t of r.normTokens) df.set(t, (df.get(t) || 0) + 1);
+    tokenDfCache.set(rows, df);
+  }
+  return df;
+}
+
 function hydrateIndexRows(rawRows) {
   if (!Array.isArray(rawRows)) return [];
   const out = [];
@@ -440,6 +451,19 @@ export function searchCourseIndex(rows, rawQuery, zctaTable = null) {
   const normTokens = normQ ? normQ.split(" ").filter(Boolean) : [];
   const rawTokens = rawQ ? rawQ.split(" ").filter(Boolean) : [];
   const qQualifiers = extractQualifiers(normQ);
+  let rarestToken = null;
+  if (normTokens.length >= 2) {
+    const df = tokenDfFor(rows);
+    // Rarest query token that occurs in the index (e.g. "thunderbird" in "Thunderbird Hills North").
+    let minDf = Infinity;
+    for (const t of normTokens) {
+      const f = df.get(t) || 0;
+      if (f > 0 && f < minDf) {
+        minDf = f;
+        rarestToken = t;
+      }
+    }
+  }
   if (rawTokens.length === 0) return [];
 
   const scored = [];
@@ -511,6 +535,17 @@ export function searchCourseIndex(rows, rawQuery, zctaTable = null) {
         }
         score += qMatch * 80 - qMiss * 60;
       }
+      // Rows missing the rarest (most distinctive) query token in both name and city rank lower.
+      if (
+        rarestToken &&
+        tokenMatchesRow(rarestToken, row.normTokens) === 0 &&
+        tokenMatchesRow(rarestToken, row.rawCity.split(" ").filter(Boolean)) === 0
+      ) {
+        score -= 150;
+      }
+      // Single-word query naming a town (e.g. "Pinehurst"): courses located there rank ahead of
+      // same-named courses elsewhere in the same score tier.
+      if (rawTokens.length === 1 && row.rawCity && row.rawCity === rawQ) score += 200;
       const extraTokens = Math.max(0, row.normTokens.length - normTokens.length);
       score -= Math.min(25, extraTokens * 3);
       if (/^\d+$/.test(row.id) || (row.id.startsWith("local:") && !row.id.startsWith("local:opengolf:"))) {
