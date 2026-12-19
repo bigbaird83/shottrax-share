@@ -1,4 +1,5 @@
 import { GOLFAPI_CREDIT_FLOOR } from "./src/course/golfApiCreditFloor.mjs";
+import { readGcaSource, handleGcaOwn, buildShadowDiff } from "./gca-replacement.js";
 
 var __defProp = Object.defineProperty;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
@@ -2797,10 +2798,34 @@ async function handleGca(request, url, rest, env, ctx, cors, apiKey) {
     return golfJson(401, { error: "install_id_required" }, cors);
   }
   const parsed = parseGcaRest(rest);
-  if (parsed.kind === "course" || parsed.kind === "green-centers") {
-    return handleGcaDurable({ kind: parsed.kind, id: parsed.id, url, rest, env, ctx, cors, apiKey, missingInstallId });
+  const gcaSource = readGcaSource(env);
+  if (gcaSource === "own") {
+    return handleGcaOwn({ parsed, url, env, cors, presentGcaCourseBody });
   }
-  return handleGcaEdgeOnly({ url, rest, env, ctx, cors, apiKey, route: "search", missingInstallId });
+  const runLiveGca = () =>
+    parsed.kind === "course" || parsed.kind === "green-centers"
+      ? handleGcaDurable({ kind: parsed.kind, id: parsed.id, url, rest, env, ctx, cors, apiKey, missingInstallId })
+      : handleGcaEdgeOnly({ url, rest, env, ctx, cors, apiKey, route: "search", missingInstallId });
+  if (gcaSource === "shadow") {
+    const t0 = Date.now();
+    const gcaResponse = await runLiveGca();
+    const gcaMs = Date.now() - t0;
+    const shadowJob = (async () => {
+      try {
+        const s0 = Date.now();
+        const ownResponse = await handleGcaOwn({ parsed, url, env, cors, presentGcaCourseBody });
+        const ownMs = Date.now() - s0;
+        const diff = await buildShadowDiff({ parsed, url, gcaResponse, ownResponse, gcaMs, ownMs });
+        console.log("[gca-shadow]", JSON.stringify(diff));
+      } catch (err) {
+        console.log("[gca-shadow-error]", String(err));
+      }
+    })();
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(shadowJob);
+    else await shadowJob;
+    return gcaResponse;
+  }
+  return runLiveGca();
 }
 __name(handleGca, "handleGca");
 __name2(handleGca, "handleGca");
@@ -2831,9 +2856,12 @@ async function handleGolfProxy(request, env, ctx, cors) {
   if (request.method !== "GET") return golfJson(405, { error: "method_not_allowed" }, cors);
   if (hit.rest == null) return golfJson(404, { error: "unknown_route" }, cors);
   const key = typeof env[hit.vendor.secret] === "string" ? env[hit.vendor.secret].trim() : "";
-  if (!key) return golfJson(503, { error: "not_configured" }, cors);
   if (hit.vendor.secret === "GOLFAPI_KEY") {
+    if (!key) return golfJson(503, { error: "not_configured" }, cors);
     return handleGolfapi(request, url, hit.rest, env, ctx, cors);
+  }
+  if (readGcaSource(env) !== "own" && !key) {
+    return golfJson(503, { error: "not_configured" }, cors);
   }
   return handleGca(request, url, hit.rest, env, ctx, cors, key);
 }
