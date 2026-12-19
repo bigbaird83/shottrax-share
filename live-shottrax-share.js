@@ -2810,12 +2810,20 @@ async function handleGca(request, url, rest, env, ctx, cors, apiKey) {
     const t0 = Date.now();
     const gcaResponse = await runLiveGca();
     const gcaMs = Date.now() - t0;
+    // The runtime sends (consumes) gcaResponse as soon as it is returned, before the waitUntil
+    // job runs, so snapshot it now; cloning later throws "Body has already been consumed".
+    let gcaSnapshot = null;
+    try {
+      gcaSnapshot = gcaResponse.clone();
+    } catch {
+      gcaSnapshot = null;
+    }
     const shadowJob = (async () => {
       try {
         const s0 = Date.now();
         const ownResponse = await handleGcaOwn({ parsed, url, env, cors, presentGcaCourseBody });
         const ownMs = Date.now() - s0;
-        const diff = await buildShadowDiff({ parsed, url, gcaResponse, ownResponse, gcaMs, ownMs });
+        const diff = await buildShadowDiff({ parsed, url, gcaResponse: gcaSnapshot, ownResponse, gcaMs, ownMs });
         console.log("[gca-shadow]", JSON.stringify(diff));
       } catch (err) {
         console.log("[gca-shadow-error]", String(err));
