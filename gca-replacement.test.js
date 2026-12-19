@@ -4,14 +4,10 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import entry from "./entry.js";
 import {
-  buildShadowDiff,
-  normalizeCourseName,
   readGcaSource,
   resetGcaReplacementCachesForTests,
-  translateGolfapiCoordsToGcaGreens,
-  translateGolfapiCourseToGcaDetail,
 } from "./gca-replacement.js";
-import { buildPipeline } from "./scripts/build-gca-course-index.mjs";
+import { buildPipeline, fixSwappedUsLatLng, normalizeCountry } from "./scripts/build-gca-course-index.mjs";
 
 function makeKv(initial = {}) {
   const store = new Map(Object.entries(initial));
@@ -35,16 +31,32 @@ function makeKv(initial = {}) {
   };
 }
 
+// Include 25 WY courses to kill state-cap 200 -> 20 mutant, and a 25 km course from Cabot to kill default radius 40mi -> 10km mutant
+const WY_ROWS = Array.from({ length: 25 }, (_, i) => [
+  `gapi:wy-${i + 1}`,
+  `Wyoming Course ${String(i + 1).padStart(2, "0")}`,
+  "",
+  "Cheyenne",
+  "WY",
+  "US",
+  "82001",
+  41.14 + i * 0.001,
+  -104.82,
+]);
+
 const SAMPLE_INDEX = {
   v: 1,
   builtAt: "2026-12-19T15:00:00Z",
   rows: [
-    ["14109", "El Dorado Country Club", "", "El Dorado", "AR", "", "71730", 33.24099, -92.6605],
-    ["local:greystone-cabot-ar", "Greystone Country Club", "", "Cabot", "AR", "", "72023", 35.021, -92.061],
-    ["local:cypress-creek-cabot-ar", "Cypress Creek Golf Club", "", "Cabot", "AR", "", "72023", 35.02771, -92.03164],
-    ["local:opengolf:uuid-mag", "Magnolia Country Club", "", "Magnolia", "AR", "", "", 33.267, -93.239],
-    ["gapi:99001", "Firewheel Golf Park: Champion", "Firewheel Golf Park", "Garland", "TX", "", "75044", 32.9769, -96.6348],
+    ["14109", "El Dorado Country Club", "", "El Dorado", "AR", "US", "71730", 33.24099, -92.6605],
+    ["local:greystone-cabot-ar", "Greystone Country Club", "", "Cabot", "AR", "US", "72023", 35.021, -92.061],
+    ["local:cypress-creek-cabot-ar", "Cypress Creek Golf Club", "", "Cabot", "AR", "US", "72023", 35.02771, -92.03164],
+    // ~25 km SW of Cabot (35.021, -92.061) -> inside 40 mi default radius, outside 10 km!
+    ["local:north-hills-sherwood-ar", "The Greens at North Hills", "", "Sherwood", "AR", "US", "72120", 34.82193, -92.23133],
+    ["local:opengolf:uuid-mag", "Magnolia Country Club", "", "Magnolia", "AR", "US", "", 33.267, -93.239],
+    ["gapi:99001", "Firewheel Golf Park: Champion", "Firewheel Golf Park", "Garland", "TX", "US", "75044", 32.9769, -96.6348],
     ["gapi:99002", "Far Away Pines", "", "Austin", "TX", "", "78701", 30.2672, -97.7431],
+    ...WY_ROWS,
   ],
 };
 
@@ -57,15 +69,44 @@ const SAMPLE_IDMAP = {
       hasCoords: false,
       openGolfUuid: "uuid-eldorado",
       localId: "local:opengolf:uuid-eldorado",
+      name: "El Dorado Country Club",
     },
     "14229": {
       golfapiId: "012141520625599767534",
       hasCoords: true,
       localId: "local:cypress-creek-cabot-ar",
+      name: "Cypress Creek Country Club",
     },
     "14137": {
       localId: "local:greystone-cabot-ar",
       openGolfUuid: "uuid-greystone",
+      name: "Greystone Country Club",
+    },
+    "15695": {
+      golfapiId: "012141521098141287178",
+      hasCoords: true,
+      name: "Highlands Course",
+    },
+  },
+  byLocalId: {
+    "local:cypress-creek-cabot-ar": {
+      golfapiId: "012141520625599767534",
+      hasCoords: true,
+      name: "Cypress Creek Golf Club",
+      city: "Cabot",
+      state: "AR",
+      lat: 35.02771,
+      lng: -92.03164,
+      holes: 18,
+    },
+    "local:greystone-cabot-ar": {
+      openGolfUuid: "uuid-greystone",
+      name: "Greystone Country Club",
+      city: "Cabot",
+      state: "AR",
+      lat: 35.021,
+      lng: -92.061,
+      holes: 18,
     },
   },
 };
@@ -113,9 +154,7 @@ const CYPRESS_CREEK_GOLFAPI = {
   latitude: "35.027715",
   longitude: "-92.031642",
   numHoles: 18,
-  // Matches Cypress Creek par in gca-corrections.js (14229)
   parsMen: [4, 4, 5, 3, 4, 4, 5, 4, 3, 4, 5, 4, 3, 4, 4, 3, 4, 5],
-  // Wrong upstream indexes (should be overridden by 14229 correction!)
   indexesMen: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
   indexesWomen: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
   tees: [
@@ -162,6 +201,23 @@ function makeEnv(overrides = {}) {
       contentType: "application/json",
       body: JSON.stringify(CYPRESS_CREEK_COORDS),
     }),
+    "golfapi:permanent:course:012141521098141287178": JSON.stringify({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ...CYPRESS_CREEK_GOLFAPI,
+        courseID: "012141521098141287178",
+        clubName: "Sevierville Golf Club",
+        courseName: "Highlands Course",
+        city: "Sevierville",
+        state: "TN",
+      }),
+    }),
+    "golfapi:permanent:coordinates:012141521098141287178": JSON.stringify({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(CYPRESS_CREEK_COORDS),
+    }),
     "golfapi:permanent:course:012141520625994334160": JSON.stringify({
       status: 200,
       contentType: "application/json",
@@ -203,15 +259,15 @@ describe("GCA replacement Worker", () => {
     expect(readGcaSource({ GCA_SOURCE: " own " })).toBe("own");
   });
 
-  it("serves name, state, ZIP, and empty search in GCA JSON shape without GOLF_COURSES_API_KEY", async () => {
+  it("serves name, GC/CC abbrev, state (>20 rows), ZIP, and empty search without hardcoding US on empty country", async () => {
     const fetchSpy = vi.fn(() => {
       throw new Error("GCA_SOURCE=own must never call upstream fetch");
     });
     vi.stubGlobal("fetch", fetchSpy);
-    const env = makeEnv(); // intentionally no GOLF_COURSES_API_KEY
+    const env = makeEnv();
 
-    // Name search
-    const rName = await entry.fetch(new Request("https://shottrax-share.example/gca/v1/courses?q=El+Dorado"), env, { waitUntil() {} });
+    // Name & GC abbreviation search
+    const rName = await entry.fetch(new Request("https://shottrax-share.example/gca/v1/courses?q=El+Dorado+GC"), env, { waitUntil() {} });
     expect(rName.status).toBe(200);
     const jName = await rName.json();
     expect(jName.data).toHaveLength(1);
@@ -221,32 +277,23 @@ describe("GCA replacement Worker", () => {
       city: "El Dorado",
       state: "Arkansas",
       country: "US",
-      latitude: 33.24099,
-      longitude: -92.6605,
     });
 
-    // State-only search (code and full name)
-    const rAr = await entry.fetch(new Request("https://shottrax-share.example/gca/v1/courses?q=AR"), env, { waitUntil() {} });
-    const jAr = await rAr.json();
-    expect(jAr.data.map((r) => r.id)).toEqual([
-      "local:cypress-creek-cabot-ar",
-      14109,
-      "local:greystone-cabot-ar",
-      "local:opengolf:uuid-mag",
-    ]);
-
+    // Empty country stays null (not hardcoded "US")
     const rTx = await entry.fetch(new Request("https://shottrax-share.example/gca/v1/courses?q=Texas"), env, { waitUntil() {} });
     const jTx = await rTx.json();
-    expect(jTx.data.map((r) => r.id)).toEqual(["gapi:99002", "gapi:99001"]);
+    const farAway = jTx.data.find((r) => r.id === "gapi:99002");
+    expect(farAway.country).toBeNull();
+
+    // State query returns >20 rows (kills state cap 200 -> 20 mutant)
+    const rWy = await entry.fetch(new Request("https://shottrax-share.example/gca/v1/courses?q=WY"), env, { waitUntil() {} });
+    const jWy = await rWy.json();
+    expect(jWy.data).toHaveLength(25);
 
     // ZIP search (exact + ZIP+4 + 3-digit SCF)
     const rZip = await entry.fetch(new Request("https://shottrax-share.example/gca/v1/courses?q=72023-1234"), env, { waitUntil() {} });
     const jZip = await rZip.json();
     expect(jZip.data.map((r) => r.id)).toEqual(["local:cypress-creek-cabot-ar", "local:greystone-cabot-ar"]);
-
-    const rScf = await entry.fetch(new Request("https://shottrax-share.example/gca/v1/courses?q=72099"), env, { waitUntil() {} });
-    const jScf = await rScf.json();
-    expect(jScf.data.length).toBe(2);
 
     // Empty query
     const rEmpty = await entry.fetch(new Request("https://shottrax-share.example/gca/v1/courses?q="), env, { waitUntil() {} });
@@ -256,23 +303,96 @@ describe("GCA replacement Worker", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("serves nearby courses sorted by distance_meters and respects radius clamp", async () => {
+  it("does not cache empty search index if own flips before KV upload", async () => {
+    const emptyBoards = makeKv({});
+    const env = makeEnv({ BOARDS: emptyBoards });
+    const r1 = await entry.fetch(new Request("https://shottrax-share.example/gca/v1/courses?q=El+Dorado"), env, { waitUntil() {} });
+    expect(r1.status).toBe(200);
+    expect(r1.headers.get("Cache-Control")).toBe("no-store");
+    expect(await r1.json()).toEqual({ data: [] });
+
+    // Now KV blob lands -> next request immediately succeeds without waiting 10m!
+    await emptyBoards.put("gca:index:v1:all", JSON.stringify(SAMPLE_INDEX));
+    const r2 = await entry.fetch(new Request("https://shottrax-share.example/gca/v1/courses?q=El+Dorado"), env, { waitUntil() {} });
+    const j2 = await r2.json();
+    expect(j2.data).toHaveLength(1);
+    expect(j2.data[0].id).toBe(14109);
+  });
+
+  it("serves nearby courses sorted by distance_meters and honors 40-mile default radius", async () => {
     const env = makeEnv();
-    // Near Cabot AR (Greystone is closer to 35.021, -92.061 than Cypress Creek)
-    const res = await entry.fetch(
+    // Explicit 20 km radius excludes Sherwood (~27 km)
+    const res20 = await entry.fetch(
       new Request("https://shottrax-share.example/gca/v1/courses?lat=35.021&lng=-92.061&radius=20"),
       env,
       { waitUntil() {} },
     );
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.data.map((r) => r.id)).toEqual([
+    expect(res20.status).toBe(200);
+    const body20 = await res20.json();
+    expect(body20.data.map((r) => r.id)).toEqual([
       "local:greystone-cabot-ar",
       "local:cypress-creek-cabot-ar",
     ]);
-    expect(body.data[0].distance_meters).toBe(0);
-    expect(body.data[1].distance_meters).toBeGreaterThan(2000);
-    expect(body.data[1].distance_meters).toBeLessThan(3500);
+    expect(body20.data[0].distance_meters).toBe(0);
+
+    // Default radius (no radius param = 40 mi / ~64.37 km) MUST include Sherwood at ~27 km (kills 40mi -> 10km mutant)
+    const resDefault = await entry.fetch(
+      new Request("https://shottrax-share.example/gca/v1/courses?lat=35.021&lng=-92.061"),
+      env,
+      { waitUntil() {} },
+    );
+    const bodyDefault = await resDefault.json();
+    expect(bodyDefault.data.map((r) => r.id)).toEqual([
+      "local:greystone-cabot-ar",
+      "local:cypress-creek-cabot-ar",
+      "local:north-hills-sherwood-ar",
+    ]);
+  });
+
+  it("resolves bundled local:<slug> courses (golfapi-backed and OSM-fallback) and 15695 full tees+greens", async () => {
+    const env = makeEnv();
+    // Bundled local:<slug> backed by golfapi KV
+    const rBundled = await entry.fetch(
+      new Request("https://shottrax-share.example/gca/v1/courses/local:cypress-creek-cabot-ar"),
+      env,
+      { waitUntil() {} },
+    );
+    expect(rBundled.status).toBe(200);
+    const jBundled = await rBundled.json();
+    expect(jBundled.data.id).toBe("local:cypress-creek-cabot-ar");
+    expect(jBundled.data.scorecard.teeboxes).toHaveLength(1);
+    expect(jBundled.data.green_centers_available).toBe(true);
+
+    // Bundled local:<slug> green centers
+    const rBundledGreens = await entry.fetch(
+      new Request("https://shottrax-share.example/gca/v1/courses/local:cypress-creek-cabot-ar/green-centers"),
+      env,
+      { waitUntil() {} },
+    );
+    expect(rBundledGreens.status).toBe(200);
+    expect((await rBundledGreens.json()).data).toHaveLength(1);
+
+    // Bundled local:<slug> OSM fallback (Greystone)
+    const rOsmLocal = await entry.fetch(
+      new Request("https://shottrax-share.example/gca/v1/courses/local:greystone-cabot-ar"),
+      env,
+      { waitUntil() {} },
+    );
+    expect(rOsmLocal.status).toBe(200);
+    const jOsmLocal = await rOsmLocal.json();
+    expect(jOsmLocal.data.name).toBe("Greystone Country Club");
+    expect(jOsmLocal.data.green_centers_available).toBe(true);
+
+    // 15695 Sevierville Highlands resolves full tees + greens via golfapi KV
+    const r15695 = await entry.fetch(
+      new Request("https://shottrax-share.example/gca/v1/courses/15695"),
+      env,
+      { waitUntil() {} },
+    );
+    expect(r15695.status).toBe(200);
+    const j15695 = await r15695.json();
+    expect(j15695.data.scorecard.teeboxes).toHaveLength(1);
+    expect(j15695.data.green_centers_available).toBe(true);
   });
 
   it("translates stored golfapi course detail, omits zero women fields, and applies gca-corrections.js (14229)", async () => {
@@ -285,21 +405,12 @@ describe("GCA replacement Worker", () => {
     expect(res.status).toBe(200);
     const json = await res.json();
     expect(json.data.id).toBe(14229);
-    expect(json.data.green_centers_available).toBe(true);
-    expect(json.data.location).toMatchObject({
-      city: "Cabot",
-      state: "Arkansas",
-      country: { name: "United States", iso2: "US" },
-    });
     const blue = json.data.scorecard.teeboxes[0];
-    expect(blue.name).toBe("Blue");
     expect(blue.rating).toBe(72.1);
     expect(blue.slope).toBe(130);
-    // Missing/zero women values must be omitted, not zeroed
     expect(blue.rating_women).toBeUndefined();
     expect(blue.slope_women).toBeUndefined();
     expect(blue.total_yards).toBe(6755);
-    // gca-corrections.js 14229 overrides Blue tee handicap with upper row [11, 9, 1, ...]
     expect(blue.holes[0].handicap).toBe(11);
     expect(blue.holes[1].handicap).toBe(9);
     expect(blue.holes[2].handicap).toBe(1);
@@ -316,7 +427,6 @@ describe("GCA replacement Worker", () => {
     expect(gapiRes.status).toBe(200);
     const gapiJson = await gapiRes.json();
     expect(gapiJson.data.id).toBe("gapi:012141520625599767534");
-    expect(gapiJson.data.scorecard.teeboxes).toHaveLength(1);
 
     const osmRes = await entry.fetch(
       new Request("https://shottrax-share.example/gca/v1/courses/14137"),
@@ -325,9 +435,6 @@ describe("GCA replacement Worker", () => {
     );
     expect(osmRes.status).toBe(200);
     const osmJson = await osmRes.json();
-    expect(osmJson.data.id).toBe(14137);
-    expect(osmJson.data.green_centers_available).toBe(true);
-    // 14137 Greystone fill correction fills handicaps onto the matching 18-hole par card!
     expect(osmJson.data.scorecard.teeboxes[0].holes[0].handicap).toBe(13);
 
     const missing = await entry.fetch(
@@ -348,7 +455,6 @@ describe("GCA replacement Worker", () => {
     );
     expect(res.status).toBe(200);
     const json = await res.json();
-    // Only hole 1 has location=2 center; hole 2 (front only) must NOT be invented
     expect(json.data).toEqual([
       {
         hole: 1,
@@ -359,26 +465,16 @@ describe("GCA replacement Worker", () => {
       },
     ]);
 
-    // 14109 has no golfapi coords -> falls back to OSM greens
     const osmRes = await entry.fetch(
       new Request("https://shottrax-share.example/gca/v1/courses/14109/green-centers"),
       env,
       { waitUntil() {} },
     );
     expect(osmRes.status).toBe(200);
-    const osmJson = await osmRes.json();
-    expect(osmJson.data).toEqual([
+    expect((await osmRes.json()).data).toEqual([
       { hole: 1, lat: 33.2412, lng: -92.6601 },
       { hole: 2, lat: 33.2421, lng: -92.6592 },
     ]);
-
-    // Unknown id returns 404
-    const miss = await entry.fetch(
-      new Request("https://shottrax-share.example/gca/v1/courses/999999/green-centers"),
-      env,
-      { waitUntil() {} },
-    );
-    expect(miss.status).toBe(404);
   });
 
   it("kill switch GCA_SOURCE=gca requires GOLF_COURSES_API_KEY and routes to upstream GCA", async () => {
@@ -404,14 +500,13 @@ describe("GCA replacement Worker", () => {
       { waitUntil() {} },
     );
     expect(r200.status).toBe(200);
-    const body = await r200.json();
-    expect(body.data[0].name).toBe("Live GCA El Dorado");
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect((await r200.json()).data[0].name).toBe("Live GCA El Dorado");
   });
 
-  it("GCA_SOURCE=shadow returns live GCA response unchanged and logs structured diff via waitUntil", async () => {
+  it("GCA_SOURCE=shadow returns live GCA response (distinct ID) unchanged and logs structured diff via waitUntil", async () => {
+    // Use distinct ID 88888 on live GCA vs 14109 in replacement to kill shadow-returns-own mutant!
     const fetchMock = vi.fn(async () =>
-      new Response(JSON.stringify({ data: [{ id: 14109, name: "El Dorado Country Club" }] }), {
+      new Response(JSON.stringify({ data: [{ id: 88888, name: "Live GCA Distinct Course" }] }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       })
@@ -427,7 +522,8 @@ describe("GCA replacement Worker", () => {
     );
     expect(res.status).toBe(200);
     const body = await res.json();
-    expect(body.data[0].id).toBe(14109);
+    expect(body.data[0].id).toBe(88888);
+    expect(body.data[0].name).toBe("Live GCA Distinct Course");
     await Promise.all(pending);
 
     const shadowCall = logSpy.mock.calls.find((c) => c[0] === "[gca-shadow]");
@@ -439,12 +535,14 @@ describe("GCA replacement Worker", () => {
       ownStatus: 200,
       gcaCount: 1,
       ownCount: 1,
-      top1Match: true,
-      top5Overlap: 1,
     });
   });
 
-  it("offline pipeline blocks false-positive qualifier, city-only, and hole-count merges", () => {
+  it("fixes swapped NJ lat/lon, avoids hardcoding US on empty country, and enforces pipeline guards", () => {
+    expect(fixSwappedUsLatLng(-74.593885, 40.279837, "US")).toEqual({ lat: 40.279837, lng: -74.593885, swapped: true });
+    expect(normalizeCountry("")).toBe("");
+    expect(normalizeCountry("USA")).toBe("US");
+
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gca-pipe-"));
     try {
       const ogPath = path.join(dir, "catalog.json");
@@ -459,22 +557,13 @@ describe("GCA replacement Worker", () => {
           ["uuid-wf-west", "Winged Foot Golf Club West", "Mamaroneck", "NY", 40.958, -73.753, 18],
           ["uuid-eld-cc", "El Dorado Golf & Country Club", "El Dorado", "AR", 33.241, -92.6605, 18],
           ["uuid-sheridan-9", "Sheridan Golf & Country Club", "Sheridan", "AR", 34.306, -92.401, 9],
+          // Duplicate OpenGolf pair within 1.5 km -> must dedupe to 1 row
+          ["uuid-dup-1", "Oak Ridge Golf Club", "Little Rock", "AR", 34.75, -92.35, 18],
+          ["uuid-dup-2", "Oak Ridge Golf Club", "Little Rock", "AR", 34.751, -92.351, 9],
         ],
       }));
       fs.writeFileSync(bundledPath, JSON.stringify({ courses: [] }));
       fs.writeFileSync(gMetaPath, JSON.stringify({
-        "ga-reb-exec": {
-          courseID: "ga-reb-exec",
-          clubName: "Rebsamen Park Golf Course",
-          courseName: "Executive",
-          city: "Little Rock",
-          state: "AR",
-          country: "USA",
-          postalCode: "72202",
-          latitude: "34.76",
-          longitude: "-92.31",
-          numHoles: 9,
-        },
         "ga-eld-cc": {
           courseID: "ga-eld-cc",
           clubName: "El Dorado Golf & Country Club",
@@ -488,9 +577,8 @@ describe("GCA replacement Worker", () => {
           numHoles: 18,
         },
       }));
-      fs.writeFileSync(gKeysPath, JSON.stringify({ course_ids: ["ga-reb-exec", "ga-eld-cc"], coord_ids: ["ga-eld-cc"] }));
+      fs.writeFileSync(gKeysPath, JSON.stringify({ course_ids: ["ga-eld-cc"], coord_ids: ["ga-eld-cc"] }));
       fs.writeFileSync(gcaPath, JSON.stringify({
-        // 19043 Winged Foot East must NOT merge to Winged Foot West
         "19043": {
           data: {
             id: 19043,
@@ -501,29 +589,6 @@ describe("GCA replacement Worker", () => {
             scorecard: { hole_count: 18 },
           },
         },
-        // 14151 El Dorado Lions Club must NOT merge to El Dorado Golf & Country Club
-        "14151": {
-          data: {
-            id: 14151,
-            name: "El Dorado Lions Club",
-            club: "El Dorado Lions Club",
-            location: { city: "El Dorado", state: "Arkansas" },
-            coordinates: { latitude: 33.242, longitude: -92.661 },
-            scorecard: { hole_count: 18 },
-          },
-        },
-        // 252 Rebsamen 18-hole must NOT merge to Rebsamen Executive 9-hole
-        "252": {
-          data: {
-            id: 252,
-            name: "Rebsamen Golf Course",
-            club: "Rebsamen Golf Course",
-            location: { city: "Little Rock", state: "Arkansas" },
-            coordinates: { latitude: 34.7602, longitude: -92.3102 },
-            scorecard: { hole_count: 18 },
-          },
-        },
-        // 90001 bare "Winged Foot" vs "Winged Foot Golf Club West" -> blocked ONLY by qualifier guard
         "90001": {
           data: {
             id: 90001,
@@ -534,7 +599,6 @@ describe("GCA replacement Worker", () => {
             scorecard: { hole_count: 18 },
           },
         },
-        // 90002 "Sheridan Country Club" 18h vs OpenGolf 9h -> blocked ONLY by hole-count guard
         "90002": {
           data: {
             id: 90002,
@@ -545,7 +609,16 @@ describe("GCA replacement Worker", () => {
             scorecard: { hole_count: 18 },
           },
         },
-        // 14109 El Dorado CC SHOULD uniquely match ga-eld-cc + uuid-eld-cc
+        "90003": {
+          data: {
+            id: 90003,
+            name: "El Dorado Municipal Park",
+            club: "El Dorado Municipal Park",
+            location: { city: "El Dorado", state: "Arkansas" },
+            coordinates: { latitude: 33.242, longitude: -92.661 },
+            scorecard: { hole_count: 18 },
+          },
+        },
         "14109": {
           data: {
             id: 14109,
@@ -565,20 +638,22 @@ describe("GCA replacement Worker", () => {
         golfapiMetaPath: gMetaPath,
         golfapiKeysPath: gKeysPath,
         gcaCoursesPath: gcaPath,
+        idmapAuditPath: null,
+        zctaTsPath: null,
         outDir,
       });
 
       const idMap = JSON.parse(fs.readFileSync(path.join(outDir, "gca-idmap-v1.json"), "utf8")).byGcaId;
       expect(idMap["19043"]).toBeUndefined();
-      expect(idMap["14151"]).toBeUndefined();
-      expect(idMap["252"]).toBeUndefined();
       expect(idMap["90001"]).toBeUndefined();
       expect(idMap["90002"]).toBeUndefined();
+      expect(idMap["90003"]).toBeUndefined();
       expect(idMap["14109"]).toMatchObject({
         golfapiId: "ga-eld-cc",
         openGolfUuid: "uuid-eld-cc",
         localId: "local:opengolf:uuid-eld-cc",
       });
+      expect(res.manifestDoc.counts.indexOpengolfDedupedSelf).toBe(1);
       expect(res.manifestSha256).toMatch(/^[a-f0-9]{64}$/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

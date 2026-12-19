@@ -3,7 +3,7 @@
  *
  * Serves /gca/v1/courses, /gca/v1/courses/{id}, and /gca/v1/courses/{id}/green-centers
  * in 100% backward-compatible GCA JSON shapes from our own KV artifacts:
- *   - BOARDS: gca:index:v1:all, gca:idmap:v1, gca:osm-greens:v1
+ *   - BOARDS: gca:index:v1:all, gca:idmap:v1, gca:osm-greens:v1, gca:zcta:v1
  *   - GOLFAPI_KV: golfapi:permanent:course:{id}, golfapi:permanent:coordinates:{id} (0 credits, read-only)
  *
  * Controlled by env.GCA_SOURCE: "gca" (default kill switch) | "shadow" | "own".
@@ -15,12 +15,25 @@ const DEFAULT_NEARBY_RADIUS_KM = 64.37376; // 40 miles
 const MAX_NEARBY_RADIUS_KM = 100;
 const MAX_SEARCH_RESULTS = 50;
 const MAX_STATE_RESULTS = 200;
-const MAX_NEARBY_RESULTS = 100;
+const MAX_NEARBY_RESULTS = 500;
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const CLIENT_MAX_AGE = 300;
 const NEGATIVE_MAX_AGE = 300;
+const ZCTA_RECORD_BYTES = 12;
 
-const STRIP_WORDS = new Set(["golf", "club", "cc", "course", "the", "links"]);
+const STRIP_WORDS = new Set([
+  "golf", "club", "cc", "gc", "gcc", "course", "the", "links",
+  "country", "at", "of", "and", "resort",
+]);
+
+const COURSE_QUALIFIERS = new Set([
+  "east", "west", "north", "south",
+  "red", "blue", "gold", "white", "black", "green", "silver", "orange", "yellow",
+  "champions", "championship", "executive", "par3", "founders", "legends",
+  "stadium", "valley", "lakes", "oaks", "honors", "chairmans", "old",
+  "upper", "lower", "new", "original", "classic", "tournament",
+  "no1", "no2", "no3", "no4", "no5", "no6", "no7", "no8", "no9",
+]);
 
 const US_STATE_BY_NAME = {
   alabama: "AL", alaska: "AK", arizona: "AZ", arkansas: "AR", california: "CA",
@@ -47,11 +60,13 @@ const STATE_NAME_BY_CODE = Object.fromEntries(
 let indexCache = null;
 let idMapCache = null;
 let osmGreensCache = null;
+let zctaCache = null;
 
 export function resetGcaReplacementCachesForTests() {
   indexCache = null;
   idMapCache = null;
   osmGreensCache = null;
+  zctaCache = null;
 }
 
 export function readGcaSource(env) {
@@ -64,9 +79,13 @@ export function normalizeCourseName(name) {
   if (typeof name !== "string") return "";
   const spaced = name
     .toLowerCase()
+    .replace(/['’]/g, "")
     .replace(/&/g, " ")
+    .replace(/#\s*(\d+)/g, " no$1 ")
+    .replace(/\bno\.?\s*(\d+)/g, " no$1 ")
+    .replace(/\bnumber\s*(\d+)/g, " no$1 ")
     .replace(/[^a-z0-9]+/g, " ")
-    .replace(/\bcountry club\b/g, " ")
+    .replace(/linkstm\b/g, "links").replace(/\bcountry club\b/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   if (!spaced) return "";
@@ -78,14 +97,23 @@ export function normalizeCourseName(name) {
     letters = "";
   };
   for (const word of spaced.split(" ")) {
-    if (word.length === 1) letters += word;
+    if (word.length === 1 && /^[a-z]$/.test(word)) letters += word;
     else {
       flush();
-      if (word) folded.push(word);
+      if (word) folded.push(word === "st" ? "saint" : word === "mt" ? "mount" : word);
     }
   }
   flush();
   return folded.filter((w) => !STRIP_WORDS.has(w)).join(" ");
+}
+
+function extractQualifiers(normStr) {
+  if (!normStr) return new Set();
+  const out = new Set();
+  for (const t of normStr.split(" ")) {
+    if (COURSE_QUALIFIERS.has(t)) out.add(t);
+  }
+  return out;
 }
 
 function isValidLatLng(lat, lng) {
@@ -137,6 +165,8 @@ function parseUsZip(q) {
 function normalizeText(s) {
   return String(s || "")
     .toLowerCase()
+    .replace(/['’]/g, "")
+    .replace(/linkstm\b/g, "links")
     .replace(/[^a-z0-9]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -150,23 +180,34 @@ function hydrateIndexRows(rawRows) {
     const [id, name, clubRaw, city, state, countryRaw, postalCode, lat, lng] = r;
     if (!id || !name) continue;
     const club = clubRaw || name;
-    const country = countryRaw || "US";
+    const country = typeof countryRaw === "string" ? countryRaw : "";
+    const stateCode = String(state || "").toUpperCase();
+    const stateName = STATE_NAME_BY_CODE[stateCode] || String(state || "");
+    const normName = normalizeCourseName(String(name));
+    const normClub = normalizeCourseName(String(club));
+    const normCombined = normClub && normClub !== normName ? `${normClub} ${normName}` : normName;
+    const normTokens = Array.from(new Set(normCombined.split(" ").filter(Boolean)));
+    const qualifiers = extractQualifiers(normCombined);
     out.push({
       id: String(id),
       name: String(name),
       club: String(club),
       city: String(city || ""),
       state: String(state || ""),
-      country: String(country),
+      stateCode,
+      stateNameLower: stateName.toLowerCase(),
+      country,
       postalCode: String(postalCode || ""),
       lat: typeof lat === "number" && Number.isFinite(lat) ? lat : null,
       lng: typeof lng === "number" && Number.isFinite(lng) ? lng : null,
-      normName: normalizeCourseName(String(name)),
-      normClub: normalizeCourseName(String(club)),
+      normName,
+      normClub,
+      normCombined,
+      normTokens,
+      qualifiers,
       rawName: normalizeText(name),
       rawClub: normalizeText(club),
       rawCity: normalizeText(city),
-      stateCode: String(state || "").toUpperCase(),
     });
   }
   return out;
@@ -190,19 +231,26 @@ async function loadCourseIndex(boards) {
   }
   const doc = await readJsonFromKv(boards, "gca:index:v1:all");
   const rows = doc && Array.isArray(doc.rows) ? hydrateIndexRows(doc.rows) : [];
-  indexCache = { boards, loadedAt: now, rows };
+  if (rows.length > 0) {
+    indexCache = { boards, loadedAt: now, rows };
+  }
   return rows;
 }
 
 async function loadGcaIdMap(boards) {
   const now = Date.now();
   if (idMapCache && now - idMapCache.loadedAt < CACHE_TTL_MS && idMapCache.boards === boards) {
-    return idMapCache.byGcaId;
+    return idMapCache.doc;
   }
   const doc = await readJsonFromKv(boards, "gca:idmap:v1");
-  const byGcaId = doc && doc.byGcaId && typeof doc.byGcaId === "object" ? doc.byGcaId : {};
-  idMapCache = { boards, loadedAt: now, byGcaId };
-  return byGcaId;
+  const parsed = {
+    byGcaId: doc && doc.byGcaId && typeof doc.byGcaId === "object" ? doc.byGcaId : {},
+    byLocalId: doc && doc.byLocalId && typeof doc.byLocalId === "object" ? doc.byLocalId : {},
+  };
+  if (doc) {
+    idMapCache = { boards, loadedAt: now, doc: parsed };
+  }
+  return parsed;
 }
 
 async function loadOsmGreens(boards) {
@@ -212,8 +260,59 @@ async function loadOsmGreens(boards) {
   }
   const doc = await readJsonFromKv(boards, "gca:osm-greens:v1");
   const byUuid = doc && doc.byUuid && typeof doc.byUuid === "object" ? doc.byUuid : {};
-  osmGreensCache = { boards, loadedAt: now, byUuid };
+  if (doc) {
+    osmGreensCache = { boards, loadedAt: now, byUuid };
+  }
   return byUuid;
+}
+
+function decodeBase64ToBytes(b64) {
+  const bin = globalThis.atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function loadZctaTable(boards) {
+  const now = Date.now();
+  if (zctaCache && now - zctaCache.loadedAt < CACHE_TTL_MS && zctaCache.boards === boards) {
+    return zctaCache.table;
+  }
+  const doc = await readJsonFromKv(boards, "gca:zcta:v1");
+  if (!doc || typeof doc.b64 !== "string" || !Number.isInteger(doc.records)) return null;
+  try {
+    const bytes = decodeBase64ToBytes(doc.b64);
+    if (bytes.length !== doc.records * ZCTA_RECORD_BYTES) return null;
+    const table = {
+      records: doc.records,
+      view: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+    };
+    zctaCache = { boards, loadedAt: now, table };
+    return table;
+  } catch {
+    return null;
+  }
+}
+
+export function lookupZctaCenter(zctaTable, zip5) {
+  if (!zctaTable || !zip5) return null;
+  const key = Number(zip5);
+  if (!Number.isInteger(key)) return null;
+  const { view, records } = zctaTable;
+  let lo = 0;
+  let hi = records - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const at = view.getUint32(mid * ZCTA_RECORD_BYTES, true);
+    if (at === key) {
+      const lat = view.getInt32(mid * ZCTA_RECORD_BYTES + 4, true) / 1e6;
+      const lng = view.getInt32(mid * ZCTA_RECORD_BYTES + 8, true) / 1e6;
+      return isValidLatLng(lat, lng) ? { lat, lng } : null;
+    }
+    if (at < key) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return null;
 }
 
 function formatSearchRow(row, distanceMeters) {
@@ -224,7 +323,7 @@ function formatSearchRow(row, distanceMeters) {
     club: row.club,
     city: row.city || null,
     state: STATE_NAME_BY_CODE[row.stateCode] || row.state || null,
-    country: row.country || "US",
+    country: row.country || null,
     latitude: row.lat,
     longitude: row.lng,
   };
@@ -234,7 +333,42 @@ function formatSearchRow(row, distanceMeters) {
   return out;
 }
 
-export function searchCourseIndex(rows, rawQuery) {
+function editDistanceAtMost1(a, b) {
+  if (a === b) return true;
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > 1) return false;
+  let i = 0;
+  let j = 0;
+  let diffs = 0;
+  while (i < la && j < lb) {
+    if (a[i] === b[j]) {
+      i++;
+      j++;
+    } else {
+      diffs++;
+      if (diffs > 1) return false;
+      if (la > lb) i++;
+      else if (lb > la) j++;
+      else {
+        i++;
+        j++;
+      }
+    }
+  }
+  return true;
+}
+
+function tokenMatchesRow(tok, rowTokens) {
+  for (const rt of rowTokens) {
+    if (rt === tok) return 2;
+    if (tok.length >= 3 && rt.startsWith(tok)) return 1.5;
+    if (tok.length >= 5 && rt.length >= 5 && editDistanceAtMost1(tok, rt)) return 1.2;
+  }
+  return 0;
+}
+
+export function searchCourseIndex(rows, rawQuery, zctaTable = null) {
   const q = typeof rawQuery === "string" ? rawQuery.trim() : "";
   if (!q || !Array.isArray(rows) || rows.length === 0) return [];
 
@@ -252,6 +386,39 @@ export function searchCourseIndex(rows, rawQuery) {
   // 2. US ZIP query (5 digits or ZIP+4)
   const zip = parseUsZip(q);
   if (zip) {
+    const center = lookupZctaCenter(zctaTable, zip);
+    if (center) {
+      const exactZip = [];
+      const nearby40 = [];
+      const nearby64 = [];
+      const latDelta = 64.5 / 110.574 + 0.05;
+      const cosLat = Math.max(0.1, Math.cos((center.lat * Math.PI) / 180));
+      const lngDelta = 64.5 / (111.32 * cosLat) + 0.05;
+      for (const row of rows) {
+        const isExactZip = row.postalCode && row.postalCode.startsWith(zip);
+        let distM = null;
+        if (row.lat != null && row.lng != null) {
+          if (isExactZip || (Math.abs(row.lat - center.lat) <= latDelta && Math.abs(row.lng - center.lng) <= lngDelta)) {
+            distM = haversineMeters(center.lat, center.lng, row.lat, row.lng);
+          }
+        }
+        if (isExactZip) {
+          exactZip.push({ distM: distM ?? 0, row });
+        } else if (distM != null && distM <= 40000) {
+          nearby40.push({ distM, row });
+        } else if (distM != null && distM <= 64400) {
+          nearby64.push({ distM, row });
+        }
+      }
+      exactZip.sort((a, b) => a.distM - b.distM || a.row.name.localeCompare(b.row.name));
+      nearby40.sort((a, b) => a.distM - b.distM || a.row.name.localeCompare(b.row.name));
+      const combined = [...exactZip, ...nearby40];
+      if (combined.length < 5) {
+        nearby64.sort((a, b) => a.distM - b.distM || a.row.name.localeCompare(b.row.name));
+        combined.push(...nearby64);
+      }
+      return combined.slice(0, MAX_SEARCH_RESULTS).map((h) => formatSearchRow(h.row, h.distM));
+    }
     const exact = [];
     const scf = [];
     const zip3 = zip.slice(0, 3);
@@ -266,38 +433,89 @@ export function searchCourseIndex(rows, rawQuery) {
     return scf.slice(0, MAX_SEARCH_RESULTS);
   }
 
-  // 3. General name / club / city search
+  // 3. General name / club / multi-course / city search
   const normQ = normalizeCourseName(q);
   const rawQ = normalizeText(q);
-  const tokens = rawQ.split(" ").filter((t) => t.length > 0);
-  if (tokens.length === 0) return [];
+  const noParenQ = q.includes("(") ? normalizeCourseName(q.replace(/\([^)]*\)/g, " ")) : "";
+  const normTokens = normQ ? normQ.split(" ").filter(Boolean) : [];
+  const rawTokens = rawQ ? rawQ.split(" ").filter(Boolean) : [];
+  const qQualifiers = extractQualifiers(normQ);
+  if (rawTokens.length === 0) return [];
 
   const scored = [];
   for (const row of rows) {
     let score = 0;
-    if (normQ && (row.normName === normQ || row.normClub === normQ)) {
+
+    if (row.rawName === rawQ) {
+      score = 1050;
+    } else if (normQ && row.normName === normQ) {
+      score = 1020;
+    } else if (row.rawClub === rawQ) {
+      score = 1005;
+    } else if (normQ && (row.normClub === normQ || row.normCombined === normQ)) {
       score = 1000;
-    } else if (row.rawName === rawQ || row.rawClub === rawQ) {
-      score = 950;
-    } else if (normQ && (row.normName.startsWith(normQ) || row.normClub.startsWith(normQ))) {
-      score = 800;
+    } else if (noParenQ && (row.normName === noParenQ || row.normClub === noParenQ)) {
+      score = 920;
+    } else if (normQ && (row.normName.startsWith(normQ) || row.normClub.startsWith(normQ) || row.normCombined.startsWith(normQ))) {
+      score = 860;
     } else if (row.rawName.startsWith(rawQ) || row.rawClub.startsWith(rawQ)) {
-      score = 750;
-    } else if (normQ && (row.normName.includes(normQ) || row.normClub.includes(normQ))) {
-      score = 600;
+      score = 820;
+    } else if (normQ && (row.normName.includes(normQ) || row.normClub.includes(normQ) || row.normCombined.includes(normQ))) {
+      score = 760;
     } else if (row.rawName.includes(rawQ) || row.rawClub.includes(rawQ)) {
-      score = 550;
-    } else {
-      const hay = `${row.rawName} ${row.rawClub} ${row.rawCity} ${row.stateCode.toLowerCase()} ${row.postalCode}`;
-      let matchedTokens = 0;
-      for (const tok of tokens) {
-        if (hay.includes(tok)) matchedTokens++;
+      score = 720;
+    } else if (normTokens.length > 0) {
+      let matched = 0;
+      let quality = 0;
+      for (const tok of normTokens) {
+        const hit = tokenMatchesRow(tok, row.normTokens);
+        if (hit > 0) {
+          matched++;
+          quality += hit;
+        }
       }
-      if (matchedTokens === tokens.length) {
-        score = 300 + (row.rawCity.includes(rawQ) ? 50 : 0);
+      if (matched === normTokens.length) {
+        score = 620 + Math.round((quality / normTokens.length) * 40);
+      } else {
+        const locTokens = [
+          ...row.normTokens,
+          ...row.rawCity.split(" ").filter(Boolean),
+          row.stateCode.toLowerCase(),
+          ...row.stateNameLower.split(" ").filter(Boolean),
+        ];
+        let locMatched = 0;
+        let nameMatched = 0;
+        for (const tok of normTokens) {
+          if (tokenMatchesRow(tok, row.normTokens) > 0) {
+            nameMatched++;
+            locMatched++;
+          } else if (tokenMatchesRow(tok, locTokens) > 0) {
+            locMatched++;
+          }
+        }
+        if (locMatched === normTokens.length && nameMatched > 0) {
+          score = 480 + nameMatched * 30;
+        } else if (normTokens.length >= 2 && matched >= normTokens.length - 1 && matched >= 2) {
+          score = 320 + Math.round((matched / normTokens.length) * 100);
+        }
       }
     }
+
     if (score > 0) {
+      if (qQualifiers.size > 0) {
+        let qMatch = 0;
+        let qMiss = 0;
+        for (const qq of qQualifiers) {
+          if (row.qualifiers.has(qq)) qMatch++;
+          else qMiss++;
+        }
+        score += qMatch * 80 - qMiss * 60;
+      }
+      const extraTokens = Math.max(0, row.normTokens.length - normTokens.length);
+      score -= Math.min(25, extraTokens * 3);
+      if (/^\d+$/.test(row.id) || (row.id.startsWith("local:") && !row.id.startsWith("local:opengolf:"))) {
+        score += 15;
+      }
       scored.push({ score, row });
     }
   }
@@ -313,7 +531,6 @@ export function nearbyCourseIndex(rows, lat, lng, radiusKmRaw) {
       ? Math.min(radiusKmRaw, MAX_NEARBY_RADIUS_KM)
       : DEFAULT_NEARBY_RADIUS_KM;
   const maxMeters = radiusKm * 1000;
-  // Quick bounding-box prefilter before haversine
   const latDelta = radiusKm / 110.574 + 0.05;
   const cosLat = Math.max(0.1, Math.cos((lat * Math.PI) / 180));
   const lngDelta = radiusKm / (111.32 * cosLat) + 0.05;
@@ -402,7 +619,6 @@ export function translateGolfapiCourseToGcaDetail(courseIdOut, golfapiCourse, gr
     const box = { name, holes };
     if (ratingMen != null) box.rating = ratingMen;
     if (slopeMen != null) box.slope = slopeMen;
-    // Omit missing/zero women values (never zero them!)
     if (ratingWomen != null) box.rating_women = ratingWomen;
     if (slopeWomen != null) box.slope_women = slopeWomen;
     if (hasAnyYards) box.total_yards = totalYards;
@@ -412,13 +628,18 @@ export function translateGolfapiCourseToGcaDetail(courseIdOut, golfapiCourse, gr
   const clubName = String(golfapiCourse.clubName || "").trim();
   const courseName = String(golfapiCourse.courseName || "").trim();
   const displayName = courseName || clubName || String(courseIdOut);
-  const lat = toFiniteNumber(golfapiCourse.latitude);
-  const lng = toFiniteNumber(golfapiCourse.longitude);
+  const rawLat = toFiniteNumber(golfapiCourse.latitude);
+  const rawLng = toFiniteNumber(golfapiCourse.longitude);
+  const countryRaw = String(golfapiCourse.country || "").trim();
+  const isUs = /^(us|usa|united states|united states of america)$/i.test(countryRaw);
+  let lat = rawLat;
+  let lng = rawLng;
+  if (isUs && lat != null && lng != null && lat < -50 && lat >= -180 && lng > 15 && lng <= 75) {
+    [lat, lng] = [lng, lat];
+  }
   const stateRaw = String(golfapiCourse.state || "").trim();
   const stateCode = stateRaw.toUpperCase();
   const stateDisplay = STATE_NAME_BY_CODE[stateCode] || stateRaw || null;
-  const countryRaw = String(golfapiCourse.country || "").trim();
-  const isUs = !countryRaw || /^(us|usa|united states)$/i.test(countryRaw);
 
   const idVal = /^\d+$/.test(String(courseIdOut)) ? Number(courseIdOut) : String(courseIdOut);
 
@@ -436,7 +657,9 @@ export function translateGolfapiCourseToGcaDetail(courseIdOut, golfapiCourse, gr
         state: stateDisplay,
         country: isUs
           ? { name: "United States", iso2: "US" }
-          : { name: countryRaw, iso2: countryRaw.slice(0, 2).toUpperCase() },
+          : countryRaw
+            ? { name: countryRaw, iso2: countryRaw.slice(0, 2).toUpperCase() }
+            : null,
       },
       coordinates:
         lat != null && lng != null && isValidLatLng(lat, lng)
@@ -457,7 +680,6 @@ export function translateGolfapiCoordsToGcaGreens(golfapiCoords) {
   const byHole = new Map();
   for (const pt of points) {
     if (!pt || typeof pt !== "object") continue;
-    // poi === 1 is green; location: 1 = front, 2 = center, 3 = back
     if (Number(pt.poi) !== 1) continue;
     const hole = positiveIntOrNull(pt.hole, 1, 18);
     const lat = toFiniteNumber(pt.latitude);
@@ -480,7 +702,6 @@ export function translateGolfapiCoordsToGcaGreens(golfapiCoords) {
   }
   const out = [];
   for (const rec of byHole.values()) {
-    // Never invent a center point if location 2 is absent
     if (typeof rec.lat === "number" && typeof rec.lng === "number") {
       out.push(rec);
     }
@@ -489,7 +710,7 @@ export function translateGolfapiCoordsToGcaGreens(golfapiCoords) {
   return out;
 }
 
-function buildOsmFallbackDetail(courseIdOut, indexRow, osmGreens) {
+function buildFallbackDetail(courseIdOut, meta, osmGreens) {
   const idVal = /^\d+$/.test(String(courseIdOut)) ? Number(courseIdOut) : String(courseIdOut);
   const holes = Array.isArray(osmGreens)
     ? osmGreens
@@ -500,22 +721,28 @@ function buildOsmFallbackDetail(courseIdOut, indexRow, osmGreens) {
         })
         .sort((a, b) => a.hole - b.hole)
     : [];
-  const holeCount = holes.length > 9 ? 18 : holes.length > 0 ? holes.length : 18;
+  const holeCount = meta?.holes || (holes.length > 9 ? 18 : holes.length > 0 ? holes.length : 18);
+  const stateCode = String(meta?.stateCode || meta?.state || "").toUpperCase();
+  const country = meta?.country || null;
   return {
     data: {
       id: idVal,
-      name: indexRow?.name || String(courseIdOut),
-      club: indexRow?.club || indexRow?.name || String(courseIdOut),
+      name: meta.name,
+      club: meta.club || meta.name,
       address: null,
-      postal_code: indexRow?.postalCode || null,
+      postal_code: meta.postalCode || null,
       location: {
-        city: indexRow?.city || null,
-        state: indexRow ? STATE_NAME_BY_CODE[indexRow.stateCode] || indexRow.state || null : null,
-        country: { name: "United States", iso2: indexRow?.country || "US" },
+        city: meta.city || null,
+        state: STATE_NAME_BY_CODE[stateCode] || meta.state || null,
+        country: country === "US"
+          ? { name: "United States", iso2: "US" }
+          : country
+            ? { name: country, iso2: country.slice(0, 2).toUpperCase() }
+            : null,
       },
       coordinates:
-        indexRow && indexRow.lat != null && indexRow.lng != null
-          ? { latitude: indexRow.lat, longitude: indexRow.lng }
+        meta.lat != null && meta.lng != null
+          ? { latitude: meta.lat, longitude: meta.lng }
           : null,
       scorecard: {
         hole_count: holeCount,
@@ -539,18 +766,30 @@ function jsonResponse(status, bodyObj, cors, maxAge) {
 
 async function resolveCourseTarget(id, boards) {
   if (id.startsWith("gapi:")) {
-    return { golfapiId: id.slice(5), openGolfUuid: null, localId: null };
+    return { golfapiId: id.slice(5), openGolfUuid: null, localId: null, meta: null };
   }
   if (id.startsWith("local:opengolf:")) {
-    return { golfapiId: null, openGolfUuid: id.slice("local:opengolf:".length), localId: id };
+    return { golfapiId: null, openGolfUuid: id.slice("local:opengolf:".length), localId: id, meta: null };
   }
   const idMap = await loadGcaIdMap(boards);
-  const entry = idMap[id];
+  if (id.startsWith("local:")) {
+    const localEntry = idMap.byLocalId[id];
+    if (!localEntry || typeof localEntry !== "object") return null;
+    return {
+      golfapiId: typeof localEntry.golfapiId === "string" ? localEntry.golfapiId : null,
+      openGolfUuid: typeof localEntry.openGolfUuid === "string" ? localEntry.openGolfUuid : null,
+      localId: id,
+      meta: localEntry,
+    };
+  }
+  const entry = idMap.byGcaId[id];
   if (!entry || typeof entry !== "object") return null;
+  const localMeta = entry.localId && idMap.byLocalId[entry.localId] ? idMap.byLocalId[entry.localId] : null;
   return {
-    golfapiId: typeof entry.golfapiId === "string" ? entry.golfapiId : null,
-    openGolfUuid: typeof entry.openGolfUuid === "string" ? entry.openGolfUuid : null,
+    golfapiId: typeof entry.golfapiId === "string" ? entry.golfapiId : localMeta?.golfapiId || null,
+    openGolfUuid: typeof entry.openGolfUuid === "string" ? entry.openGolfUuid : localMeta?.openGolfUuid || null,
     localId: typeof entry.localId === "string" ? entry.localId : null,
+    meta: localMeta || (entry.name ? { name: entry.name } : null),
   };
 }
 
@@ -568,11 +807,12 @@ export async function handleGcaOwn({ parsed, url, env, cors, presentGcaCourseBod
     if (lat != null && lng != null) {
       const radiusKm = toFiniteNumber(url.searchParams.get("radius"));
       const data = nearbyCourseIndex(rows, lat, lng, radiusKm);
-      return jsonResponse(200, { data }, cors, CLIENT_MAX_AGE);
+      return jsonResponse(200, { data }, cors, rows.length > 0 ? CLIENT_MAX_AGE : 0);
     }
     const q = url.searchParams.get("q") || "";
-    const data = searchCourseIndex(rows, q);
-    return jsonResponse(200, { data }, cors, CLIENT_MAX_AGE);
+    const zctaTable = parseUsZip(q) ? await loadZctaTable(boards) : null;
+    const data = searchCourseIndex(rows, q, zctaTable);
+    return jsonResponse(200, { data }, cors, rows.length > 0 ? CLIENT_MAX_AGE : 0);
   }
 
   // 2. Detail (/gca/v1/courses/{id})
@@ -593,9 +833,12 @@ export async function handleGcaOwn({ parsed, url, env, cors, presentGcaCourseBod
           rawCoords && translateGolfapiCoordsToGcaGreens(unwrapGolfapiKvEnvelope(rawCoords)).length > 0
         );
         let hasGreens = hasGolfapiGreens;
-        if (!hasGreens && target.openGolfUuid) {
+        if (!hasGreens && (target.localId || target.openGolfUuid)) {
           const osmGreensMap = await loadOsmGreens(boards);
-          hasGreens = Boolean(osmGreensMap[target.openGolfUuid]?.length);
+          hasGreens = Boolean(
+            (target.localId && osmGreensMap[target.localId]?.length) ||
+            (target.openGolfUuid && osmGreensMap[target.openGolfUuid]?.length)
+          );
         }
         const detail = translateGolfapiCourseToGcaDetail(id, courseObj, hasGreens);
         const rawJson = JSON.stringify(detail);
@@ -614,16 +857,19 @@ export async function handleGcaOwn({ parsed, url, env, cors, presentGcaCourseBod
       }
     }
 
-    // Fallback to OSM-only metadata if mapped to an OpenGolf course
-    if (target.openGolfUuid || target.localId) {
+    if (target.openGolfUuid || target.localId || target.meta?.name) {
       const [rows, osmGreensMap] = await Promise.all([
         loadCourseIndex(boards),
-        target.openGolfUuid ? loadOsmGreens(boards) : Promise.resolve({}),
+        loadOsmGreens(boards),
       ]);
       const indexRow = rows.find((r) => r.id === target.localId || r.id === id) || null;
-      const osmGreens = target.openGolfUuid ? osmGreensMap[target.openGolfUuid] || null : null;
-      if (indexRow || osmGreens) {
-        const detail = buildOsmFallbackDetail(id, indexRow, osmGreens);
+      const meta = indexRow || (target.meta?.name ? target.meta : null);
+      const greens =
+        (target.localId && osmGreensMap[target.localId]) ||
+        (target.openGolfUuid && osmGreensMap[target.openGolfUuid]) ||
+        null;
+      if (meta && meta.name) {
+        const detail = buildFallbackDetail(id, meta, greens);
         const rawJson = JSON.stringify(detail);
         const presented =
           typeof presentGcaCourseBody === "function"
@@ -661,11 +907,14 @@ export async function handleGcaOwn({ parsed, url, env, cors, presentGcaCourseBod
       }
     }
 
-    if (target.openGolfUuid) {
+    if (target.localId || target.openGolfUuid) {
       const osmGreensMap = await loadOsmGreens(boards);
-      const osmGreens = osmGreensMap[target.openGolfUuid];
-      if (Array.isArray(osmGreens) && osmGreens.length > 0) {
-        const data = osmGreens.map((g) => ({ hole: g.hole, lat: g.lat, lng: g.lng }));
+      const fallbackGreens =
+        (target.localId && osmGreensMap[target.localId]) ||
+        (target.openGolfUuid && osmGreensMap[target.openGolfUuid]) ||
+        null;
+      if (Array.isArray(fallbackGreens) && fallbackGreens.length > 0) {
+        const data = fallbackGreens.map((g) => ({ hole: g.hole, lat: g.lat, lng: g.lng }));
         return jsonResponse(200, { data }, cors, CLIENT_MAX_AGE);
       }
     }

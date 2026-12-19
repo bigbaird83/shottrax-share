@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 /**
  * Offline dry-run builder for ShotTraxx Worker GCA replacement artifacts:
- *   - course-index:v1:meta
- *   - course-index:v1:all
- *   - gca-idmap:v1
- *   - gca-osm-greens:v1 (green centers from OpenGolf shards for OSM-only courses)
+ *   - gca:index:v1:meta
+ *   - gca:index:v1:all
+ *   - gca:idmap:v1  (byGcaId: 156/201 verified matches + byLocalId: all 686 shipped bundled local:* IDs)
+ *   - gca:osm-greens:v1 (green centers from OpenGolf shards & bundled cards for courses without GOLFAPI_KV coords)
+ *   - gca:zcta:v1 (packed Census 2025 US ZCTA lookup for urban/suburban/rural ZIP queries)
  *   - manifest.json (exact SHA-256 hashes & byte sizes for every KV blob)
- *   - gca-idmap-audit.json (matched, ambiguous, unmatched GCA IDs for Signal Lab)
+ *   - gca-idmap-audit.json (matched, held/rejected, unmatched GCA IDs for Signal Lab)
  *
  * DRY RUN ONLY: writes local files only; ZERO KV writes, ZERO paid API calls.
  */
@@ -16,7 +17,10 @@ import path from "node:path";
 
 const LINK_RADIUS_M = 1500;
 const EARTH_RADIUS_M = 6371000;
-const STRIP_WORDS = new Set(["golf", "club", "cc", "course", "the", "links"]);
+const STRIP_WORDS = new Set([
+  "golf", "club", "cc", "gc", "gcc", "course", "the", "links",
+  "country", "at", "of", "and", "resort",
+]);
 
 const US_STATES = {
   alabama: "AL", alaska: "AK", arizona: "AZ", arkansas: "AR", california: "CA",
@@ -33,7 +37,7 @@ const US_STATES = {
 };
 const VALID_STATE_CODES = new Set(Object.values(US_STATES));
 
-// Hand-verified local catalog courses shipped in 1.0.40/1.0.41 (src/course/catalog.ts + bundledGolfApiCards.ts)
+// Hand-verified local catalog courses shipped in 1.0.40/1.0.41 (src/course/catalog.ts + hydrate.ts)
 const STATIC_LOCAL_CATALOG = [
   { key: "desoto-hot-springs-village-ar", name: "DeSoto Golf Course", city: "Hot Springs Village", state: "AR", lat: 34.6754, lng: -92.9873, holes: 18, aliases: ["DeSoto"] },
   { key: "delta-cc-mcgehee-ar", name: "Delta Country Club", city: "McGehee", state: "AR", lat: 33.6281, lng: -91.3745, holes: 9, aliases: ["Delta CC"] },
@@ -47,10 +51,40 @@ const STATIC_LOCAL_CATALOG = [
   { key: "chasing-aces-bossier-city-la", name: "Chasing Aces", city: "Bossier City", state: "LA", lat: 32.524513, lng: -93.744428, holes: 9, aliases: [] },
 ];
 
+// ShotTraxx Lead's 4 approved manual accepts on top of Signal Lab's 152 tight_match.py matches (156/201 total)
+export const APPROVED_MANUAL_ACCEPTS = {
+  "14151": {
+    osm: ["local:opengolf:21f1a775-a8f6-4719-a896-620575d763c1"],
+    golfapi: [],
+    approvedBy: "ShotTraxx Lead",
+    reason: "El Dorado Lions Club geometry-confirmed OpenGolf course (distinct from El Dorado CC)",
+  },
+  "1872": {
+    osm: [],
+    golfapi: ["012141520637977539398"],
+    approvedBy: "ShotTraxx Lead",
+    reason: "Red Mountain Ranch CC name+par confirmed golfapi course",
+  },
+  "14355": {
+    osm: [],
+    golfapi: ["012141520625312276771"],
+    localId: "local:chenal-country-club-founders-little-rock-ar",
+    approvedBy: "ShotTraxx Lead",
+    reason: "Chenal Country Club Founders bundled+golfapi course",
+  },
+  "23982": {
+    osm: ["local:opengolf:292f99c3-26e6-428d-bf4e-6bea3d5bb1ca"],
+    golfapi: [],
+    approvedBy: "ShotTraxx Lead",
+    reason: "Greens-only geometry-confirmed OpenGolf course",
+  },
+};
+
 export function normalizeCourseName(name) {
   if (typeof name !== "string") return "";
   const spaced = name
     .toLowerCase()
+    .replace(/['’]/g, "")
     .replace(/&/g, " ")
     .replace(/[^a-z0-9]+/g, " ")
     .replace(/\bcountry club\b/g, " ")
@@ -65,22 +99,14 @@ export function normalizeCourseName(name) {
     letters = "";
   };
   for (const word of spaced.split(" ")) {
-    if (word.length === 1) letters += word;
+    if (word.length === 1 && /^[a-z]$/.test(word)) letters += word;
     else {
       flush();
-      if (word) folded.push(word);
+      if (word) folded.push(word === "st" ? "saint" : word === "mt" ? "mount" : word);
     }
   }
   flush();
   return folded.filter((w) => !STRIP_WORDS.has(w)).join(" ");
-}
-
-export function courseNamesLooselyMatch(a, b) {
-  const left = normalizeCourseName(a);
-  const right = normalizeCourseName(b);
-  if (!left || !right) return false;
-  if (left === right) return true;
-  return left.includes(right) || right.includes(left);
 }
 
 export function isValidLatLng(lat, lng) {
@@ -95,6 +121,17 @@ export function isValidLatLng(lat, lng) {
     lng <= 180 &&
     !(lat === 0 && lng === 0)
   );
+}
+
+/** Fixes swapped US (lon, lat) pairs such as NJ Cranbury & Cream Ridge (-74.5, 40.2 -> 40.2, -74.5). */
+export function fixSwappedUsLatLng(lat, lng, country) {
+  if (lat == null || lng == null) return { lat: null, lng: null, swapped: false };
+  const isUs = country === "US" || /^(us|usa|united states)$/i.test(String(country || "").trim());
+  if (isUs && lat < -50 && lat >= -180 && lng > 15 && lng <= 75) {
+    return { lat: lng, lng: lat, swapped: true };
+  }
+  if (!isValidLatLng(lat, lng)) return { lat: null, lng: null, swapped: false };
+  return { lat, lng, swapped: false };
 }
 
 export function haversineMeters(lat1, lng1, lat2, lng2) {
@@ -113,14 +150,15 @@ export function normalizeState(raw) {
   if (!t) return "";
   const upper = t.toUpperCase();
   if (VALID_STATE_CODES.has(upper)) return upper;
-  const mapped = US_STATES[t.toLowerCase()];
-  return mapped || t;
+  return US_STATES[t.toLowerCase()] || t;
 }
 
+/** Does NOT hardcode "US" when country is empty. */
 export function normalizeCountry(raw) {
-  if (typeof raw !== "string") return "US";
+  if (typeof raw !== "string") return "";
   const t = raw.trim().toUpperCase();
-  if (!t || t === "USA" || t === "UNITED STATES" || t === "UNITED STATES OF AMERICA") return "US";
+  if (!t) return "";
+  if (t === "USA" || t === "UNITED STATES" || t === "UNITED STATES OF AMERICA") return "US";
   return t;
 }
 
@@ -166,6 +204,22 @@ function parseBundledCourseCentroid(course) {
   return null;
 }
 
+function parseBundledGreens(course) {
+  if (!Array.isArray(course.holes)) return [];
+  const greens = [];
+  for (const h of course.holes) {
+    const hole = toNum(h?.hole);
+    const lat = toNum(h?.green?.lat);
+    const lng = toNum(h?.green?.lng);
+    const par = toNum(h?.par);
+    if (hole != null && hole >= 1 && hole <= 18 && lat != null && lng != null && isValidLatLng(lat, lng)) {
+      greens.push({ hole, par: par != null && par >= 3 && par <= 6 ? par : null, lat: roundCoord(lat), lng: roundCoord(lng) });
+    }
+  }
+  greens.sort((a, b) => a.hole - b.hole);
+  return greens;
+}
+
 function parseLocality(locality) {
   if (typeof locality !== "string") return { city: "", state: "" };
   const parts = locality.split(",").map((s) => s.trim());
@@ -195,9 +249,10 @@ function golfapiDisplayName(g) {
 
 const COURSE_QUALIFIERS = new Set([
   "east", "west", "north", "south",
-  "red", "blue", "gold", "white", "black", "green", "silver", "orange",
+  "red", "blue", "gold", "white", "black", "green", "silver", "orange", "yellow",
   "champions", "championship", "executive", "par3", "founders", "legends",
-  "upper", "lower", "old", "new", "original", "classic", "stadium", "tournament",
+  "stadium", "valley", "lakes", "oaks", "honors", "chairmans", "old",
+  "upper", "lower", "new", "original", "classic", "tournament",
   "no1", "no2", "no3", "no4", "no5", "no6", "no7", "no8", "no9",
 ]);
 
@@ -209,7 +264,7 @@ function extractQualifiers(name) {
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i];
     if (COURSE_QUALIFIERS.has(t)) out.add(t);
-    if (t === "no" && i + 1 < toks.length && /^\d+$/.test(toks[i + 1])) {
+    if ((t === "no" || t === "number") && i + 1 < toks.length && /^\d+$/.test(toks[i + 1])) {
       out.add("no" + toks[i + 1]);
     }
     if (t === "par" && toks[i + 1] === "3") out.add("par3");
@@ -221,12 +276,8 @@ function qualifiersConflict(a, b) {
   const qa = extractQualifiers(a);
   const qb = extractQualifiers(b);
   if (qa.size === 0 && qb.size === 0) return false;
-  for (const q of qa) {
-    if (!qb.has(q)) return true;
-  }
-  for (const q of qb) {
-    if (!qa.has(q)) return true;
-  }
+  for (const q of qa) if (!qb.has(q)) return true;
+  for (const q of qb) if (!qa.has(q)) return true;
   return false;
 }
 
@@ -242,8 +293,6 @@ function buildEffectiveNames(club, course) {
   if (!cCourse) return [cClub];
   const nc = normalizeCourseName(cClub);
   const nr = normalizeCourseName(cCourse);
-  // If course is distinct from club (multi-course facility like "Winged Foot" / "East" or "Chenal" / "Bear Den"),
-  // NEVER emit bare clubName alone so one sub-course cannot match another sub-course.
   if (nc && nr && nc !== nr && !nc.includes(nr) && !nr.includes(nc)) {
     return [cClub + " " + cCourse];
   }
@@ -268,7 +317,6 @@ function candidateNameMatches(targetNames, candNames, city) {
         loose = true;
       } else if (nt.includes(nc) || nc.includes(nt)) {
         const shorter = nt.length <= nc.length ? nt : nc;
-        // Block city-only prefix matches like "El Dorado Lions Club" <-> "El Dorado Country Club"
         if (isCityOnlyOverlap(shorter, city)) continue;
         loose = true;
       }
@@ -277,7 +325,6 @@ function candidateNameMatches(targetNames, candNames, city) {
   return { exact, loose };
 }
 
-// Spatial grid bucket (~0.02 deg ≈ 2.2 km) for fast ≤1.5 km neighbor lookup
 function buildGrid(items) {
   const grid = new Map();
   for (const item of items) {
@@ -293,6 +340,19 @@ function buildGrid(items) {
     arr.push(item);
   }
   return grid;
+}
+
+function addToGrid(grid, item) {
+  if (!isValidLatLng(item.lat, item.lng)) return;
+  const gx = Math.floor(item.lat * 50);
+  const gy = Math.floor(item.lng * 50);
+  const key = `${gx}:${gy}`;
+  let arr = grid.get(key);
+  if (!arr) {
+    arr = [];
+    grid.set(key, arr);
+  }
+  arr.push(item);
 }
 
 function queryGrid(grid, lat, lng) {
@@ -315,7 +375,6 @@ function findUniqueMatch(targetNames, lat, lng, grid, { city = "", holes = null 
   for (const cand of nearby) {
     const distM = haversineMeters(lat, lng, cand.lat, cand.lng);
     if (distM > LINK_RADIUS_M) continue;
-    // Hole-count guard when both sides know their hole count (e.g. 9 vs 18)
     if (holes && cand.holes && Number(holes) !== Number(cand.holes)) continue;
     const m = candidateNameMatches(targetNames, cand.names, city || cand.city || "");
     if (m.loose) {
@@ -329,6 +388,20 @@ function findUniqueMatch(targetNames, lat, lng, grid, { city = "", holes = null 
   return { status: "ambiguous", match: null, candidates: hits };
 }
 
+function extractZctaBase64FromTs(zctaTsPath) {
+  if (!zctaTsPath || !fs.existsSync(zctaTsPath)) return null;
+  const src = fs.readFileSync(zctaTsPath, "utf8");
+  const recMatch = /ZCTA_2025_RECORDS\s*=\s*(\d+)/.exec(src);
+  const bytesMatch = /ZCTA_2025_PACKED_BYTES\s*=\s*(\d+)/.exec(src);
+  const b64Match = /ZCTA_2025_B64\s*=\s*['"`]([A-Za-z0-9+/=\s]+)['"`]/.exec(src);
+  if (!recMatch || !bytesMatch || !b64Match) return null;
+  return {
+    records: Number(recMatch[1]),
+    packedBytes: Number(bytesMatch[1]),
+    b64: b64Match[1].replace(/\s+/g, ""),
+  };
+}
+
 export function buildPipeline({
   opengolfCatalogPath,
   opengolfHolesDir,
@@ -336,6 +409,8 @@ export function buildPipeline({
   golfapiMetaPath,
   golfapiKeysPath,
   gcaCoursesPath,
+  idmapAuditPath,
+  zctaTsPath,
   outDir,
 }) {
   fs.mkdirSync(outDir, { recursive: true });
@@ -344,10 +419,11 @@ export function buildPipeline({
   const ogRaw = JSON.parse(fs.readFileSync(opengolfCatalogPath, "utf8"));
   const ogRows = Array.isArray(ogRaw.c) ? ogRaw.c : [];
   const opengolfItems = [];
+  const opengolfByUuid = new Map();
   for (const row of ogRows) {
     const [uuid, name, city, state, lat, lng, holes] = row;
     if (!uuid || !name || !isValidLatLng(lat, lng)) continue;
-    opengolfItems.push({
+    const item = {
       uuid: String(uuid),
       localId: `local:opengolf:${uuid}`,
       name: String(name).trim(),
@@ -359,14 +435,19 @@ export function buildPipeline({
       lng: Number(lng),
       holes: typeof holes === "number" ? holes : null,
       names: [String(name).trim()],
-    });
+    };
+    opengolfItems.push(item);
+    opengolfByUuid.set(item.uuid, item);
   }
 
   // 2. Load Bundled golfapi cards (676) + 10 static shipped local catalog courses
   const bundledRaw = JSON.parse(fs.readFileSync(bundledGolfapiPath, "utf8"));
   const bundledCourses = Array.isArray(bundledRaw.courses) ? bundledRaw.courses : [];
   const bundledItems = [];
+  const bundledByLocalId = new Map();
+  const bundledByGolfapiId = new Map();
   const seenLocalKeys = new Set();
+
   for (const c of bundledCourses) {
     const key = String(c.courseKey || "").trim();
     if (!key || seenLocalKeys.has(key)) continue;
@@ -377,7 +458,7 @@ export function buildPipeline({
     const gId = extractGolfapiIdFromSourceRef(c.sourceRef);
     const aliases = Array.isArray(c.aliases) ? c.aliases.map(String) : [];
     const displayName = String(c.displayName || "").trim();
-    bundledItems.push({
+    const item = {
       key,
       localId: `local:${key}`,
       golfapiId: gId,
@@ -389,13 +470,17 @@ export function buildPipeline({
       lat: center.lat,
       lng: center.lng,
       holes: Array.isArray(c.holes) ? c.holes.length : 18,
+      greens: parseBundledGreens(c),
       names: [displayName, ...aliases].filter(Boolean),
-    });
+    };
+    bundledItems.push(item);
+    bundledByLocalId.set(item.localId, item);
+    if (gId && !bundledByGolfapiId.has(gId)) bundledByGolfapiId.set(gId, item);
   }
   for (const s of STATIC_LOCAL_CATALOG) {
     if (seenLocalKeys.has(s.key)) continue;
     seenLocalKeys.add(s.key);
-    bundledItems.push({
+    const item = {
       key: s.key,
       localId: `local:${s.key}`,
       golfapiId: null,
@@ -407,156 +492,251 @@ export function buildPipeline({
       lat: s.lat,
       lng: s.lng,
       holes: s.holes,
+      greens: [],
       names: [s.name, ...(s.aliases || [])].filter(Boolean),
-    });
+    };
+    bundledItems.push(item);
+    bundledByLocalId.set(item.localId, item);
   }
 
-  // 3. Load Stored golfapi KV courses (4,369)
+  // 3. Load Stored golfapi KV courses (4,369) with NJ swapped lat/lon fix & non-hardcoded country
   const gMeta = JSON.parse(fs.readFileSync(golfapiMetaPath, "utf8"));
   const gKeys = JSON.parse(fs.readFileSync(golfapiKeysPath, "utf8"));
   const coordIdSet = new Set(gKeys.coord_ids || []);
   const golfapiItems = [];
+  const golfapiById = new Map();
+  let swappedLatLonFixed = 0;
+
   for (const [cid, g] of Object.entries(gMeta)) {
-    const lat = toNum(g.latitude);
-    const lng = toNum(g.longitude);
+    const country = normalizeCountry(g.country);
+    const rawLat = toNum(g.latitude);
+    const rawLng = toNum(g.longitude);
+    const fixed = fixSwappedUsLatLng(rawLat, rawLng, country);
+    if (fixed.swapped) swappedLatLonFixed++;
     const display = golfapiDisplayName(g);
     if (!display) continue;
     const names = buildEffectiveNames(g.clubName, g.courseName);
-    golfapiItems.push({
+    const item = {
       golfapiId: String(cid),
       name: display,
       club: (g.clubName || display).trim(),
       city: (g.city || "").trim(),
       state: normalizeState(g.state),
-      country: normalizeCountry(g.country),
+      country,
       postalCode: (g.postalCode || "").trim(),
-      lat: lat != null && isValidLatLng(lat, lng) ? lat : null,
-      lng: lng != null && isValidLatLng(lat, lng) ? lng : null,
+      lat: fixed.lat,
+      lng: fixed.lng,
       holes: toNum(g.numHoles),
+      hasTees: Boolean(g.hasTees),
       hasCoords: coordIdSet.has(String(cid)),
       names,
-    });
+    };
+    golfapiItems.push(item);
+    golfapiById.set(String(cid), item);
   }
 
   const golfapiGrid = buildGrid(golfapiItems.filter((x) => x.lat != null));
   const bundledGrid = buildGrid(bundledItems);
   const opengolfGrid = buildGrid(opengolfItems);
 
-  // 4. Build verified unique-match GCA <-> own ID map (gca-idmap:v1)
-  const gcaRaw = JSON.parse(fs.readFileSync(gcaCoursesPath, "utf8"));
+  // 4. Build verified GCA <-> own ID map (gca:idmap:v1)
+  // When Signal Lab's audited idmap-dryrun.json is provided, emit the exact 152 decision=match rows
+  // plus ShotTraxx Lead's 4 approved manual accepts = 156/201 (0 par mismatches, 0 wrong-course merges).
   const byGcaId = {};
   const byGolfapiIdToGcaId = {};
   const gcaAudit = {
-    totalGcaCourses: Object.keys(gcaRaw).length,
+    mode: "standalone",
+    totalGcaCourses: 0,
+    matchedTotal: 0,
     matchedGolfapi: 0,
     matchedLocalOnly: 0,
     matchedOsmOnly: 0,
-    ambiguousGolfapi: [],
-    ambiguousLocal: [],
-    unmatched: [],
+    greensOnlyMatched: 0,
+    manualAccepts: 0,
+    parMismatches: 0,
+    wrongCourseMerges: 0,
+    unmatchedOrHeld: [],
   };
 
-  const gcaEntries = Object.entries(gcaRaw).sort((a, b) => Number(a[0]) - Number(b[0]));
-  for (const [gcaId, wrapper] of gcaEntries) {
-    const d = wrapper?.data || wrapper || {};
-    const name = String(d.name || "").trim();
-    const club = String(d.club || "").trim();
-    const lat = toNum(d.coordinates?.latitude ?? d.latitude);
-    const lng = toNum(d.coordinates?.longitude ?? d.longitude);
-    const targetNames = buildEffectiveNames(club, name);
-    const gcaCity = String(d.location?.city || d.city || "").trim();
-    const gcaHoles = toNum(d.scorecard?.hole_count);
+  if (idmapAuditPath && fs.existsSync(idmapAuditPath)) {
+    gcaAudit.mode = "signal_lab_audited";
+    const dm = JSON.parse(fs.readFileSync(idmapAuditPath, "utf8"));
+    const rows = Array.isArray(dm.rows) ? dm.rows : [];
+    gcaAudit.totalGcaCourses = rows.length;
 
-    const gMatch = findUniqueMatch(targetNames, lat, lng, golfapiGrid, { city: gcaCity, holes: gcaHoles });
-    const bMatch = findUniqueMatch(targetNames, lat, lng, bundledGrid, { city: gcaCity, holes: gcaHoles });
-    const oMatch = findUniqueMatch(targetNames, lat, lng, opengolfGrid, { city: gcaCity, holes: gcaHoles });
-
-    const entry = {};
-    if (gMatch.status === "matched") {
-      entry.golfapiId = gMatch.match.cand.golfapiId;
-      entry.hasCoords = gMatch.match.cand.hasCoords;
-      entry.golfapiDistM = gMatch.match.distM;
-    } else if (gMatch.status === "ambiguous") {
-      gcaAudit.ambiguousGolfapi.push({
-        gcaId,
-        name,
-        club,
-        lat,
-        lng,
-        candidates: gMatch.candidates.map((c) => ({
-          golfapiId: c.cand.golfapiId,
-          name: c.cand.name,
-          distM: c.distM,
-          exact: c.exact,
-        })),
+    const pickBestGolfapiId = (ids) => {
+      if (!Array.isArray(ids) || ids.length === 0) return null;
+      // Prefer an ID that exists in GOLFAPI_KV with both tees and coords, then tees, then coords
+      const scored = ids.map((id) => {
+        const sId = String(id);
+        const meta = golfapiById.get(sId);
+        const hasCoords = coordIdSet.has(sId);
+        const score = (meta ? 4 : 0) + (meta?.hasTees ? 2 : 0) + (hasCoords ? 1 : 0);
+        return { sId, score };
       });
-    }
+      scored.sort((a, b) => b.score - a.score || a.sId.localeCompare(b.sId));
+      return scored[0].sId;
+    };
 
-    if (bMatch.status === "matched") {
-      entry.localId = bMatch.match.cand.localId;
-      entry.localDistM = bMatch.match.distM;
-      // If bundled card carries a verified golfapi courseID and golfapi match didn't already conflict
-      if (!entry.golfapiId && bMatch.match.cand.golfapiId && gMatch.status !== "ambiguous" && gMeta[bMatch.match.cand.golfapiId]) {
-        entry.golfapiId = bMatch.match.cand.golfapiId;
-        entry.hasCoords = coordIdSet.has(entry.golfapiId);
-        entry.viaBundledRef = true;
+    for (const row of rows) {
+      const gid = String(row.gca);
+      const manual = APPROVED_MANUAL_ACCEPTS[gid] || null;
+      const isMatch = row.decision === "match";
+      if (!isMatch && !manual) {
+        gcaAudit.unmatchedOrHeld.push({
+          gcaId: gid,
+          name: row.name || "",
+          club: row.club || "",
+          city: row.city || "",
+          state: row.state || "",
+          decision: row.decision,
+          reason: row.reason || null,
+        });
+        continue;
       }
-    } else if (bMatch.status === "ambiguous") {
-      gcaAudit.ambiguousLocal.push({
-        gcaId,
-        name,
-        candidates: bMatch.candidates.map((c) => ({ localId: c.cand.localId, name: c.cand.name, distM: c.distM })),
-      });
-    }
 
-    if (oMatch.status === "matched") {
-      entry.openGolfUuid = oMatch.match.cand.uuid;
-      entry.openGolfState = oMatch.match.cand.state;
-      if (!entry.localId) {
-        entry.localId = oMatch.match.cand.localId;
-        entry.localDistM = oMatch.match.distM;
+      const golfapiIds = manual ? manual.golfapi : (row.map?.golfapi || []);
+      const osmIds = manual ? manual.osm : (row.map?.osm || []);
+      const bestGolfapi = pickBestGolfapiId(golfapiIds);
+      const firstOsmRaw = Array.isArray(osmIds) && osmIds.length > 0 ? String(osmIds[0]) : null;
+      const openGolfUuid = firstOsmRaw ? firstOsmRaw.replace(/^local:opengolf:/, "") : null;
+      const ogItem = openGolfUuid ? opengolfByUuid.get(openGolfUuid) : null;
+
+      let localId = manual?.localId || null;
+      if (!localId && bestGolfapi && bundledByGolfapiId.has(bestGolfapi)) {
+        localId = bundledByGolfapiId.get(bestGolfapi).localId;
       }
-    }
+      if (!localId && ogItem) {
+        localId = ogItem.localId;
+      }
 
-    if (entry.golfapiId || entry.localId) {
-      byGcaId[gcaId] = entry;
+      const entry = {};
+      if (bestGolfapi) {
+        entry.golfapiId = bestGolfapi;
+        entry.hasCoords = coordIdSet.has(bestGolfapi);
+      }
+      if (localId) entry.localId = localId;
+      if (ogItem) {
+        entry.openGolfUuid = ogItem.uuid;
+        entry.openGolfState = ogItem.state;
+      } else if (openGolfUuid) {
+        entry.openGolfUuid = openGolfUuid;
+      }
+      if (row.name || row.club) {
+        entry.name = row.name || row.club;
+      }
+      if (manual) {
+        entry.approvedBy = manual.approvedBy;
+        gcaAudit.manualAccepts++;
+      }
+
+      byGcaId[gid] = entry;
+      gcaAudit.matchedTotal++;
+      if (row.first_pass === "greens-only") gcaAudit.greensOnlyMatched++;
       if (entry.golfapiId) {
         gcaAudit.matchedGolfapi++;
-        if (!byGolfapiIdToGcaId[entry.golfapiId]) {
-          byGolfapiIdToGcaId[entry.golfapiId] = gcaId;
-        }
+        if (!byGolfapiIdToGcaId[entry.golfapiId]) byGolfapiIdToGcaId[entry.golfapiId] = gid;
       } else if (entry.localId?.startsWith("local:opengolf:")) {
         gcaAudit.matchedOsmOnly++;
       } else {
         gcaAudit.matchedLocalOnly++;
       }
-    } else {
-      gcaAudit.unmatched.push({
-        gcaId,
-        name,
-        club,
-        city: d.location?.city || d.city || "",
-        state: d.location?.state || d.state || "",
-        lat,
-        lng,
-        golfapiStatus: gMatch.status,
-      });
+    }
+  } else {
+    // Standalone matcher (used for synthetic unit tests)
+    const gcaRaw = JSON.parse(fs.readFileSync(gcaCoursesPath, "utf8"));
+    const gcaEntries = Object.entries(gcaRaw).sort((a, b) => Number(a[0]) - Number(b[0]));
+    gcaAudit.totalGcaCourses = gcaEntries.length;
+
+    for (const [gcaId, wrapper] of gcaEntries) {
+      const d = wrapper?.data || wrapper || {};
+      const name = String(d.name || "").trim();
+      const club = String(d.club || "").trim();
+      const lat = toNum(d.coordinates?.latitude ?? d.latitude);
+      const lng = toNum(d.coordinates?.longitude ?? d.longitude);
+      const targetNames = buildEffectiveNames(club, name);
+      const gcaCity = String(d.location?.city || d.city || "").trim();
+      const gcaHoles = toNum(d.scorecard?.hole_count);
+
+      const gMatch = findUniqueMatch(targetNames, lat, lng, golfapiGrid, { city: gcaCity, holes: gcaHoles });
+      const bMatch = findUniqueMatch(targetNames, lat, lng, bundledGrid, { city: gcaCity, holes: gcaHoles });
+      const oMatch = findUniqueMatch(targetNames, lat, lng, opengolfGrid, { city: gcaCity, holes: gcaHoles });
+
+      const entry = {};
+      if (gMatch.status === "matched") {
+        entry.golfapiId = gMatch.match.cand.golfapiId;
+        entry.hasCoords = gMatch.match.cand.hasCoords;
+        entry.golfapiDistM = gMatch.match.distM;
+      }
+      if (bMatch.status === "matched") {
+        entry.localId = bMatch.match.cand.localId;
+        entry.localDistM = bMatch.match.distM;
+        if (!entry.golfapiId && bMatch.match.cand.golfapiId && gMatch.status !== "ambiguous" && gMeta[bMatch.match.cand.golfapiId]) {
+          entry.golfapiId = bMatch.match.cand.golfapiId;
+          entry.hasCoords = coordIdSet.has(entry.golfapiId);
+        }
+      }
+      if (oMatch.status === "matched") {
+        entry.openGolfUuid = oMatch.match.cand.uuid;
+        entry.openGolfState = oMatch.match.cand.state;
+        if (!entry.localId) {
+          entry.localId = oMatch.match.cand.localId;
+          entry.localDistM = oMatch.match.distM;
+        }
+      }
+      if (entry.golfapiId || entry.localId) {
+        if (name || club) entry.name = name || club;
+        byGcaId[gcaId] = entry;
+        gcaAudit.matchedTotal++;
+        if (entry.golfapiId) {
+          gcaAudit.matchedGolfapi++;
+          if (!byGolfapiIdToGcaId[entry.golfapiId]) byGolfapiIdToGcaId[entry.golfapiId] = gcaId;
+        } else if (entry.localId?.startsWith("local:opengolf:")) {
+          gcaAudit.matchedOsmOnly++;
+        } else {
+          gcaAudit.matchedLocalOnly++;
+        }
+      } else {
+        gcaAudit.unmatchedOrHeld.push({ gcaId, name, club, city: gcaCity, decision: "unmatched" });
+      }
     }
   }
 
-  // 5. Deduplicate & build course-index:v1:all
-  // Strategy:
-  //   a) Start with verified shipped bundled golfapi + static local catalog (686 rows) -> id = local:<key>
-  //   b) Add stored golfapi KV courses (4,369 rows):
-  //      - Skip if already linked by golfapiId to a bundled card, OR unique-matched within 1.5km + loose name to a bundled card (enrich bundled row with postalCode & golfapiId).
-  //      - Otherwise emit row with id = mapped GCA id (if uniquely mapped in byGolfapiIdToGcaId) else gapi:<courseID>.
-  //   c) Add OpenGolf catalog courses (9,157 rows):
-  //      - Skip if unique-matched within 1.5km + loose name to an already-indexed bundled or golfapi course (enrich that row with openGolfUuid if helpful).
-  //      - Otherwise emit row with id = local:opengolf:<uuid>.
+  // 5. Build byLocalId for ALL 686 shipped bundled local:<slug> courses so NONE ever 404
+  const byLocalId = {};
+  for (const b of bundledItems) {
+    let gId = b.golfapiId && golfapiById.has(b.golfapiId) ? b.golfapiId : null;
+    if (!gId) {
+      const m = findUniqueMatch(b.names, b.lat, b.lng, golfapiGrid, { city: b.city, holes: b.holes });
+      if (m.status === "matched") gId = m.match.cand.golfapiId;
+    }
+    const om = findUniqueMatch(b.names, b.lat, b.lng, opengolfGrid, { city: b.city, holes: b.holes });
+    const entry = {
+      name: b.name,
+      city: b.city,
+      state: b.state,
+      lat: roundCoord(b.lat),
+      lng: roundCoord(b.lng),
+      holes: b.holes,
+    };
+    if (gId) {
+      entry.golfapiId = gId;
+      entry.hasCoords = coordIdSet.has(gId);
+    }
+    if (om.status === "matched") {
+      entry.openGolfUuid = om.match.cand.uuid;
+      entry.openGolfState = om.match.cand.state;
+    }
+    byLocalId[b.localId] = entry;
+  }
+
+  // 6. Deduplicate & build gca:index:v1:all
   const indexRows = [];
-  const bundledByGolfapiId = new Map();
+  const bundledRowByGolfapiId = new Map();
 
   for (const b of bundledItems) {
+    const gId = byLocalId[b.localId]?.golfapiId || b.golfapiId || null;
+    const gRec = gId ? golfapiById.get(gId) : null;
     const row = {
       id: b.localId,
       name: b.name,
@@ -564,27 +744,23 @@ export function buildPipeline({
       city: b.city,
       state: b.state,
       country: b.country,
-      postalCode: "",
+      postalCode: gRec?.postalCode || "",
       lat: roundCoord(b.lat),
       lng: roundCoord(b.lng),
+      holes: b.holes,
       source: "bundled",
-      ...(b.golfapiId ? { golfapiId: b.golfapiId } : {}),
+      names: b.names,
     };
-    if (b.golfapiId && gMeta[b.golfapiId]) {
-      row.postalCode = (gMeta[b.golfapiId].postalCode || "").trim();
-    }
     indexRows.push(row);
-    if (b.golfapiId) bundledByGolfapiId.set(b.golfapiId, row);
+    if (gId) bundledRowByGolfapiId.set(gId, row);
   }
 
-  const bundledRowGrid = buildGrid(
-    indexRows.map((r) => ({ ...r, names: [r.name, r.club].filter(Boolean) }))
-  );
+  const bundledRowGrid = buildGrid(indexRows);
 
   let golfapiAdded = 0;
   let golfapiDedupedToBundled = 0;
   for (const g of golfapiItems) {
-    if (bundledByGolfapiId.has(g.golfapiId)) {
+    if (bundledRowByGolfapiId.has(g.golfapiId)) {
       golfapiDedupedToBundled++;
       continue;
     }
@@ -607,27 +783,46 @@ export function buildPipeline({
       postalCode: g.postalCode,
       lat: g.lat != null ? roundCoord(g.lat) : null,
       lng: g.lng != null ? roundCoord(g.lng) : null,
+      holes: g.holes,
       source: "golfapi",
-      golfapiId: g.golfapiId,
+      names: g.names,
     });
     golfapiAdded++;
   }
 
-  const existingGrid = buildGrid(
-    indexRows
-      .filter((r) => r.lat != null && r.lng != null)
-      .map((r) => ({ ...r, names: [r.name, r.club].filter(Boolean) }))
+  // Dedupe OpenGolf against existing bundled/golfapi rows AND against same-name OpenGolf duplicates within 1.5 km
+  const existingGrid = buildGrid(indexRows.filter((r) => r.lat != null && r.lng != null));
+  const opengolfSorted = [...opengolfItems].sort(
+    (a, b) => (b.holes || 0) - (a.holes || 0) || a.uuid.localeCompare(b.uuid)
   );
+  const ogAcceptedGrid = new Map();
 
   let opengolfAdded = 0;
-  let opengolfDeduped = 0;
-  for (const o of opengolfItems) {
-    const m = findUniqueMatch(o.names, o.lat, o.lng, existingGrid, { city: o.city, holes: o.holes });
-    if (m.status === "matched") {
-      opengolfDeduped++;
+  let opengolfDedupedExisting = 0;
+  let opengolfDedupedSelf = 0;
+  for (const o of opengolfSorted) {
+    const mExisting = findUniqueMatch(o.names, o.lat, o.lng, existingGrid, { city: o.city, holes: o.holes });
+    if (mExisting.status === "matched") {
+      opengolfDedupedExisting++;
       continue;
     }
-    indexRows.push({
+    // Check same-name OpenGolf duplicate within 1.5 km (collapses the 453 duplicate pairs!)
+    const nearbyOg = queryGrid(ogAcceptedGrid, o.lat, o.lng);
+    const normO = normalizeCourseName(o.name);
+    let isSelfDup = false;
+    for (const prev of nearbyOg) {
+      if (haversineMeters(o.lat, o.lng, prev.lat, prev.lng) > LINK_RADIUS_M) continue;
+      if (qualifiersConflict(o.name, prev.name)) continue;
+      if (normO && normO === normalizeCourseName(prev.name)) {
+        isSelfDup = true;
+        break;
+      }
+    }
+    if (isSelfDup) {
+      opengolfDedupedSelf++;
+      continue;
+    }
+    const row = {
       id: o.localId,
       name: o.name,
       club: o.club,
@@ -637,28 +832,46 @@ export function buildPipeline({
       postalCode: "",
       lat: roundCoord(o.lat),
       lng: roundCoord(o.lng),
+      holes: o.holes,
       source: "opengolf",
-    });
+      names: o.names,
+    };
+    indexRows.push(row);
+    addToGrid(ogAcceptedGrid, row);
     opengolfAdded++;
   }
 
-  // Sort deterministically by state, name, id
   indexRows.sort((a, b) =>
     (a.state || "").localeCompare(b.state || "") ||
     a.name.localeCompare(b.name) ||
     a.id.localeCompare(b.id)
   );
 
-  // 6. Build compact OSM green-centers lookup for GCA-mapped OSM-only courses
-  const osmGreensByUuid = {};
+  // 7. Build compact gca:osm-greens:v1 for:
+  //    a) GCA-mapped courses without GOLFAPI_KV coords that have an openGolfUuid
+  //    b) Bundled local:<slug> courses without GOLFAPI_KV coords (from golfapi-bundled.json or OpenGolf shard)
+  const osmGreensByKey = {};
   const neededStates = new Set();
   const neededUuids = new Set();
+
   for (const entry of Object.values(byGcaId)) {
-    if (!entry.hasCoords && entry.openGolfUuid && entry.openGolfState) {
-      neededStates.add(entry.openGolfState);
+    if (!entry.hasCoords && entry.openGolfUuid) {
       neededUuids.add(entry.openGolfUuid);
+      if (entry.openGolfState) neededStates.add(entry.openGolfState);
     }
   }
+  for (const [localId, entry] of Object.entries(byLocalId)) {
+    if (!entry.hasCoords) {
+      const b = bundledByLocalId.get(localId);
+      if (b && b.greens && b.greens.length > 0) {
+        osmGreensByKey[localId] = b.greens;
+      } else if (entry.openGolfUuid) {
+        neededUuids.add(entry.openGolfUuid);
+        if (entry.openGolfState) neededStates.add(entry.openGolfState);
+      }
+    }
+  }
+
   if (opengolfHolesDir && fs.existsSync(opengolfHolesDir)) {
     for (const st of neededStates) {
       const shardPath = path.join(opengolfHolesDir, `${st}.json`);
@@ -675,22 +888,20 @@ export function buildPipeline({
             greens.push({ hole: holeNum, par: typeof par === "number" ? par : null, lat: roundCoord(gLat), lng: roundCoord(gLng) });
           }
         }
-        if (greens.length > 0) osmGreensByUuid[uuid] = greens;
+        if (greens.length > 0) osmGreensByKey[uuid] = greens;
       }
     }
   }
 
-  // 7. Serialize compact KV blobs (dry run files)
-  // Compact tuple format for course-index:v1:all to minimize KV size & V8 parse time:
-  // [id, name, club, city, state, country, postalCode, lat, lng]
-  // Note: club is "" when identical to name (rehydrated to name at runtime).
+  // 8. Serialize compact KV blobs (dry run files)
+  // Tuple: [id, name, club ("" if === name), city, state, country ("" if unknown, never hardcoded US), postalCode, lat, lng]
   const compactRows = indexRows.map((r) => [
     r.id,
     r.name,
     r.club === r.name ? "" : r.club,
     r.city,
     r.state,
-    r.country === "US" ? "" : r.country,
+    r.country || "",
     r.postalCode,
     r.lat,
     r.lng,
@@ -698,14 +909,22 @@ export function buildPipeline({
 
   const builtAt = new Date().toISOString();
   const allBlob = JSON.stringify({ v: 1, builtAt, rows: compactRows });
-  const idMapBlob = JSON.stringify({ v: 1, builtAt, byGcaId });
-  const osmGreensBlob = JSON.stringify({ v: 1, builtAt, byUuid: osmGreensByUuid });
+  const idMapBlob = JSON.stringify({ v: 1, builtAt, byGcaId, byLocalId });
+  const osmGreensBlob = JSON.stringify({ v: 1, builtAt, byUuid: osmGreensByKey });
 
   const blobs = {
     "gca:index:v1:all": { file: "course-index-v1-all.json", content: allBlob },
     "gca:idmap:v1": { file: "gca-idmap-v1.json", content: idMapBlob },
     "gca:osm-greens:v1": { file: "gca-osm-greens-v1.json", content: osmGreensBlob },
   };
+
+  const zctaData = extractZctaBase64FromTs(zctaTsPath);
+  if (zctaData) {
+    blobs["gca:zcta:v1"] = {
+      file: "gca-zcta-v1.json",
+      content: JSON.stringify({ v: 1, builtAt, ...zctaData }),
+    };
+  }
 
   const manifestEntries = {};
   for (const [kvKey, info] of Object.entries(blobs)) {
@@ -726,21 +945,25 @@ export function buildPipeline({
       inputOpengolf: opengolfItems.length,
       inputBundled: bundledItems.length,
       inputGolfapiKv: golfapiItems.length,
+      swappedLatLonFixed,
       indexTotal: indexRows.length,
       indexBundled: bundledItems.length,
       indexGolfapiAdded: golfapiAdded,
       indexGolfapiDedupedToBundled: golfapiDedupedToBundled,
       indexOpengolfAdded: opengolfAdded,
-      indexOpengolfDeduped: opengolfDeduped,
+      indexOpengolfDedupedExisting: opengolfDedupedExisting,
+      indexOpengolfDedupedSelf: opengolfDedupedSelf,
       gcaIdMapTotal: Object.keys(byGcaId).length,
       gcaInputTotal: gcaAudit.totalGcaCourses,
       gcaMatchedGolfapi: gcaAudit.matchedGolfapi,
       gcaMatchedLocalOnly: gcaAudit.matchedLocalOnly,
       gcaMatchedOsmOnly: gcaAudit.matchedOsmOnly,
-      gcaAmbiguousGolfapi: gcaAudit.ambiguousGolfapi.length,
-      gcaAmbiguousLocal: gcaAudit.ambiguousLocal.length,
-      gcaUnmatched: gcaAudit.unmatched.length,
-      osmGreensCourses: Object.keys(osmGreensByUuid).length,
+      gcaGreensOnlyMatched: gcaAudit.greensOnlyMatched,
+      gcaManualAccepts: gcaAudit.manualAccepts,
+      gcaUnmatchedOrHeld: gcaAudit.unmatchedOrHeld.length,
+      localIdMapTotal: Object.keys(byLocalId).length,
+      osmGreensCourses: Object.keys(osmGreensByKey).length,
+      zctaRecords: zctaData ? zctaData.records : 0,
     },
     blobs: manifestEntries,
   };
@@ -763,11 +986,8 @@ export function buildPipeline({
     kvBlobs: manifestEntries,
   };
   const manifestRaw = JSON.stringify(manifestDoc, null, 2) + "\n";
-  const manifestPath = path.join(outDir, "manifest.json");
-  fs.writeFileSync(manifestPath, manifestRaw, "utf8");
-
-  const auditPath = path.join(outDir, "gca-idmap-audit.json");
-  fs.writeFileSync(auditPath, JSON.stringify(gcaAudit, null, 2) + "\n", "utf8");
+  fs.writeFileSync(path.join(outDir, "manifest.json"), manifestRaw, "utf8");
+  fs.writeFileSync(path.join(outDir, "gca-idmap-audit.json"), JSON.stringify(gcaAudit, null, 2) + "\n", "utf8");
 
   return { manifestDoc, manifestSha256: sha256(manifestRaw), gcaAudit };
 }
@@ -786,6 +1006,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     golfapiMetaPath: args.golfapiMeta || "/workspace/gca-replace-dryrun/raw-cache/golfapi-courses-meta.json",
     golfapiKeysPath: args.golfapiKeys || "/workspace/gca-replace-dryrun/golfapi-kv-keys.json",
     gcaCoursesPath: args.gcaCourses || "/workspace/gca-replace-dryrun/raw-cache/gca-courses.json",
+    idmapAuditPath: args.idmapAudit !== undefined ? args.idmapAudit : "/tmp/sl-gca-audit/idmap-dryrun.json",
+    zctaTsPath: args.zctaTs || "/workspace/gca-replace-plan/snap/app/src/course/zcta/zcta2025.ts",
     outDir: args.out || "/workspace/gca-replace-dryrun/artifacts",
   });
   console.log(JSON.stringify({
