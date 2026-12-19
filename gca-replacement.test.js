@@ -609,6 +609,55 @@ describe("GCA replacement Worker", () => {
     });
   });
 
+  it("GCA_SOURCE=shadow diff still reads the live GCA body after the runtime consumed the returned response", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            { id: 88888, name: "Live GCA Distinct Course" },
+            { id: 88889, name: "Live GCA Second Course" },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      )
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const pending = [];
+    const env = makeEnv({ GCA_SOURCE: "shadow", GOLF_COURSES_API_KEY: "test-gca-key" });
+    // Hold the replacement's KV reads so the shadow job cannot reach the diff until released,
+    // like production where the replacement reads KV after the response has been sent.
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const realGet = env.BOARDS.get.bind(env.BOARDS);
+    let returned = false;
+    env.BOARDS.get = async (key) => { if (returned) await gate; return realGet(key); };
+
+    const res = await entry.fetch(
+      new Request("https://shottrax-share.example/gca/v1/courses?q=El+Dorado"),
+      env,
+      { waitUntil(p) { pending.push(p); } },
+    );
+    returned = true;
+    expect(res.status).toBe(200);
+    // Cloudflare consumes the returned response body before waitUntil work completes.
+    const body = await res.json();
+    expect(body.data[0].id).toBe(88888);
+    expect(res.bodyUsed).toBe(true);
+
+    release();
+    await Promise.all(pending);
+
+    const shadowCall = logSpy.mock.calls.find((c) => c[0] === "[gca-shadow]");
+    expect(shadowCall).toBeTruthy();
+    const diff = JSON.parse(shadowCall[1]);
+    expect(diff.diffError).toBeUndefined();
+    expect(diff.diffErrorMsg).toBeUndefined();
+    expect(diff).toMatchObject({ route: "search", gcaStatus: 200, ownStatus: 200, gcaCount: 2 });
+    expect(typeof diff.ownCount).toBe("number");
+    expect(typeof diff.top5Overlap).toBe("number");
+  });
+
   it("fixes swapped NJ lat/lon, avoids hardcoding US on empty country, and enforces pipeline guards", () => {
     expect(fixSwappedUsLatLng(-74.593885, 40.279837, "US")).toEqual({ lat: 40.279837, lng: -74.593885, swapped: true });
     expect(normalizeCountry("")).toBe("");

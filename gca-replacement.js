@@ -1041,8 +1041,9 @@ export async function buildShadowDiff({ parsed, url, gcaResponse, ownResponse, g
         record.medianDistM = Math.round(dists[Math.floor(dists.length / 2)]);
       }
     }
-  } catch {
+  } catch (err) {
     record.diffError = true;
+    record.diffErrorMsg = String(err && err.message ? err.message : err).slice(0, 160);
   }
   return record;
 }
