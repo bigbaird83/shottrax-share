@@ -20,6 +20,9 @@ const CACHE_TTL_MS = 10 * 60 * 1000;
 const CLIENT_MAX_AGE = 300;
 const NEGATIVE_MAX_AGE = 300;
 const ZCTA_RECORD_BYTES = 12;
+const EXACT_NAME_TIER_MIN = 1000;
+const TOWN_BOOST = 140;
+const TOWN_BOOST_CAP = 1019;
 
 const STRIP_WORDS = new Set([
   "golf", "club", "cc", "gc", "gcc", "course", "the", "links",
@@ -543,13 +546,21 @@ export function searchCourseIndex(rows, rawQuery, zctaTable = null) {
       ) {
         score -= 150;
       }
-      // Single-word query naming a town (e.g. "Pinehurst"): courses located there rank ahead of
-      // same-named courses elsewhere in the same score tier.
-      if (rawTokens.length === 1 && row.rawCity && row.rawCity === rawQ) score += 200;
       const extraTokens = Math.max(0, row.normTokens.length - normTokens.length);
       score -= Math.min(25, extraTokens * 3);
       if (/^\d+$/.test(row.id) || (row.id.startsWith("local:") && !row.id.startsWith("local:opengolf:"))) {
         score += 15;
+      }
+      // Single-word query naming a town (e.g. "Pinehurst"): courses located there rank ahead of
+      // weaker matches elsewhere, but only below the exact-name tiers and capped at 1019 so an
+      // exact-name course (1020/1050) in another city is never displaced.
+      if (
+        score < EXACT_NAME_TIER_MIN &&
+        rawTokens.length === 1 &&
+        row.rawCity &&
+        row.rawCity === rawQ
+      ) {
+        score = Math.min(TOWN_BOOST_CAP, score + TOWN_BOOST);
       }
       scored.push({ score, row });
     }

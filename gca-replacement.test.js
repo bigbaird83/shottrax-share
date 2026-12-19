@@ -303,6 +303,32 @@ describe("GCA replacement Worker", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it("single-word town boost never lifts town prefix matches above an exact-name course in another city", async () => {
+    const rows = [
+      // Exact raw-name course (1050) located in another city.
+      ["gapi:exact-newport", "Newport", "Newport Golf Course", "Crosby", "TX", "US", "", 29.9, -94.06],
+      // Exact normalized-name courses (1020) located in the queried town.
+      ["local:opengolf:uuid-newport-cc-1", "Newport Country Club", "Newport Country Club", "Newport", "RI", "US", "", 41.49, -71.31],
+      ["local:opengolf:uuid-newport-gc", "Newport Golf Club", "Newport Golf Club", "Newport", "RI", "US", "", 41.48, -71.3],
+      // Prefix matches (860) located in the queried town.
+      ["local:opengolf:uuid-newport-no1", "Newport Resort Country Club No 1", "", "Newport", "RI", "US", "", 41.47, -71.3],
+      ["local:opengolf:uuid-newport-no2", "Newport Resort Country Club No 2", "", "Newport", "RI", "US", "", 41.46, -71.3],
+    ];
+    const boards = makeKv({
+      "gca:index:v1:all": JSON.stringify({ v: 1, builtAt: "2026-12-19T15:00:00Z", rows }),
+      "gca:idmap:v1": JSON.stringify(SAMPLE_IDMAP),
+      "gca:osm-greens:v1": JSON.stringify(SAMPLE_OSM_GREENS),
+    });
+    const env = makeEnv({ BOARDS: boards });
+    const res = await entry.fetch(new Request("https://shottrax-share.example/gca/v1/courses?q=Newport"), env, { waitUntil() {} });
+    expect(res.status).toBe(200);
+    const ids = (await res.json()).data.map((r) => r.id);
+    expect(ids[0]).toBe("gapi:exact-newport");
+    // Town prefix matches still rank ahead of nothing above the exact-name tier, and stay in the list.
+    expect(ids).toContain("local:opengolf:uuid-newport-no2");
+    expect(ids.indexOf("local:opengolf:uuid-newport-cc-1")).toBeGreaterThan(0);
+  });
+
   it("rural ZIP search uses gca:zcta:v1 centroid when no index row carries that postal code", async () => {
     // Packed gca:zcta:v1 records (12 bytes LE each: uint32 zip, int32 lat*1e6, int32 lng*1e6), sorted by zip.
     const packZcta = (recs) => {
