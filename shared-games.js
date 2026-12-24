@@ -46,6 +46,7 @@ import {
   readJsonObject,
   unknownFields,
 } from "./friends.js";
+import { evaluateManualPress, normalizeSidePress, storedPresses } from "./side-game-press.js";
 
 export const SHARED_MAX_PLAYERS = 8;
 export const SHARED_MAX_TEAMS = 2;
@@ -342,6 +343,7 @@ export async function handleSharedGames(request, url, env, cors) {
   if (route.kind === "suggestion") return postSuggestionAction(request, env, cors, route.gameId, route.suggestionId);
   if (route.kind === "pairs") return postPairs(request, env, cors, route.gameId);
   if (route.kind === "sideConfig") return postSideConfig(request, env, cors, route.gameId);
+  if (route.kind === "sidePress") return postSidePress(request, env, cors, route.gameId);
   if (route.kind === "sideMe") return postSideMe(request, env, cors, route.gameId);
   return postScore(request, env, cors, route.gameId);
 }
@@ -374,6 +376,10 @@ function routeOf(pathname) {
   if (parts.length === 3 && parts[1] === "side-games" && parts[2] === "wolf-picks") {
     if (!ID_RE.test(parts[0])) return { kind: "bad" };
     return { kind: "wolfPicks", gameId: parts[0] };
+  }
+  if (parts.length === 3 && parts[1] === "side-games" && parts[2] === "presses") {
+    if (!ID_RE.test(parts[0])) return { kind: "bad" };
+    return { kind: "sidePress", gameId: parts[0] };
   }
   if (parts.length === 3 && parts[1] === "side-games" && (parts[2] === "config" || parts[2] === "me")) {
     if (!ID_RE.test(parts[0])) return { kind: "bad" };
@@ -542,6 +548,37 @@ async function postSideMe(request, env, cors, gameId) {
   if (access.response) return access.response;
   const answer = await gameCall(env, gameId, {
     op: "sideMe",
+    callerId: ready.caller.ownerId,
+    now: Date.now(),
+    ...body.write,
+  });
+  return mapSide(answer, cors);
+}
+
+/**
+ * Manual press (Side Games Phase 2). Presses are the one exception to the hole-1 lock.
+ *
+ *   POST /v1/shared-games/:id/side-games/presses
+ *     { segment, startHole, clientWriteId, holeCount?, startHoleOfRound?, strokeIndexes? }
+ *     → 200 the same body as GET .../side-games
+ *   The organizer or a player on a side down in that segment may add one press per segment
+ *   (Front 9, Back 9, Overall 18). The press is appended to the stored presses, so presses
+ *   from different phones never replace each other. configVersion does not change and
+ *   confirms stay. Base terms are never written here.
+ */
+async function postSidePress(request, env, cors, gameId) {
+  const ready = await readyCaller(request, env, cors);
+  if (ready.response) return ready.response;
+  const limited = await consumeReadLimit(request, env, ready.friendKey, "keysgwrite:", "ipsgwrite:", cors);
+  if (limited) return limited;
+  const parsed = await readJsonObject(request, SIDE_BODY_LIMIT, false);
+  if (parsed.error) return bodyError(parsed, cors);
+  const body = normalizeSidePress(parsed.value, ID_RE);
+  if (body.error) return reply(400, { error: "invalid_body" }, cors);
+  const access = await accessGame(ready, env, cors, gameId);
+  if (access.response) return access.response;
+  const answer = await gameCall(env, gameId, {
+    op: "sidePress",
     callerId: ready.caller.ownerId,
     now: Date.now(),
     ...body.write,
@@ -812,8 +849,21 @@ function mapSide(answer, cors) {
   if (answer.error === "forbidden") return reply(403, { error: "forbidden" }, cors);
   if (answer.error === "invalid_body") return reply(400, { error: "invalid_body" }, cors);
   if (answer.error === "not_found") return reply(404, { error: "not_found" }, cors);
+  if (SIDE_PRESS_REFUSALS.has(answer.error)) return reply(409, { error: answer.error }, cors);
   return reply(503, { error: "unavailable" }, cors);
 }
+
+const SIDE_PRESS_REFUSALS = new Set([
+  "presses_off",
+  "unsupported",
+  "invalid_segment",
+  "press_cap",
+  "no_holes_scored",
+  "segment_finished",
+  "next_hole_scored",
+  "start_hole_mismatch",
+  "nobody_down",
+]);
 
 /** A plain JSON object, bounded in size, depth, width and string length. Returns a clean copy or null. */
 export function cleanSideConfig(value) {
@@ -1774,6 +1824,7 @@ export class SharedGame {
       if (op === "sideRead") return gameJson(this.#sideRead(body));
       if (op === "sideConfig") return gameJson(this.ctx.storage.transactionSync(() => this.#sideConfig(body)));
       if (op === "sideMe") return gameJson(this.ctx.storage.transactionSync(() => this.#sideMe(body)));
+      if (op === "sidePress") return gameJson(this.ctx.storage.transactionSync(() => this.#sidePress(body)));
       if (op === "wolfRead") return gameJson(this.#wolfRead(body));
       if (op === "wolfOrder") return gameJson(this.ctx.storage.transactionSync(() => this.#wolfSetOrder(body)));
       if (op === "wolfPick") return gameJson(this.ctx.storage.transactionSync(() => this.#wolfPick(body)));
@@ -1995,6 +2046,71 @@ export class SharedGame {
       now,
     );
     this.#run("UPDATE side_game_player SET confirmed_version = NULL, updated_at = ? WHERE confirmed_version IS NOT NULL", now);
+    this.#sideRemember(callerId, clientWriteId);
+    return { ok: true, side: this.#sideBody(row) };
+  }
+
+  /** Standing scores per hole, keyed by player id, from each cell's standing entry. */
+  #standingScores() {
+    const byHole = new Map();
+    for (const cell of this.#scores()) {
+      if (!byHole.has(cell.hole)) byHole.set(cell.hole, { hole: cell.hole, scores: {} });
+      byHole.get(cell.hole).scores[cell.playerId] = cell.strokes;
+    }
+    return [...byHole.values()];
+  }
+
+  /**
+   * Append one manual press. Allowed after hole 1 (presses are the exception to the lock).
+   * The caller must be a player on the game, and the organizer or a player on a side down in
+   * that segment, judged from the standing scores and the stored config. A press already
+   * stored for the same (segment, startHole) is a replay: 200 with the standing state.
+   * Another press on a segment that already has one is 409 press_cap. The append keeps every
+   * stored press, leaves configVersion and confirms alone, and never touches base terms.
+   */
+  #sidePress({ callerId, segment, startHole, clientWriteId, holeCount, startHoleOfRound, strokeIndexes, now }) {
+    const row = this.#gameRow();
+    if (!row) return { ok: false, error: "not_found" };
+    if (!this.#isPlayer(callerId)) return { ok: false, error: "forbidden" };
+    const stored = this.#sql("SELECT config_json, version FROM side_game_config WHERE id = 1");
+    if (stored.length !== 1) return { ok: false, error: "no_side_games" };
+    let config;
+    try {
+      config = JSON.parse(stored[0].config_json);
+    } catch {
+      return { ok: false, error: "no_side_games" };
+    }
+    if (!config || typeof config !== "object" || Array.isArray(config)) return { ok: false, error: "no_side_games" };
+    const presses = storedPresses(config);
+    if (presses.some((press) => press.segment === segment && press.startHole === startHole)) {
+      return { ok: true, side: this.#sideBody(row) };
+    }
+    if (this.#sideSeen(callerId, clientWriteId)) return { ok: true, side: this.#sideBody(row) };
+    if (presses.some((press) => press.segment === segment)) return { ok: false, error: "press_cap" };
+    const version = Number(stored[0].version);
+    const sidePlayers = this.#sql("SELECT player_id, opted_in, confirmed_version FROM side_game_player").map((player) => ({
+      playerId: player.player_id,
+      optedIn: Number(player.opted_in) === 1,
+      confirmedVersion: player.confirmed_version == null ? null : Number(player.confirmed_version),
+    }));
+    sidePlayers.configVersion = version;
+    sidePlayers.organizerId = row.organizer_id;
+    const verdict = evaluateManualPress({
+      config,
+      players: sidePlayers,
+      format: row.format,
+      scores: this.#standingScores(),
+      callerId,
+      segment,
+      startHole,
+      holeCount: holeCount ?? null,
+      roundStartHole: startHoleOfRound ?? null,
+      strokeIndexes: strokeIndexes ?? null,
+    });
+    if (!verdict.ok) return { ok: false, error: verdict.reason === "not_authorized" ? "forbidden" : verdict.reason };
+    const kept = Array.isArray(config.presses) ? config.presses : [];
+    const next = { ...config, presses: [...kept, verdict.press] };
+    this.#run("UPDATE side_game_config SET config_json = ?, updated_at = ? WHERE id = 1", JSON.stringify(next), now);
     this.#sideRemember(callerId, clientWriteId);
     return { ok: true, side: this.#sideBody(row) };
   }
