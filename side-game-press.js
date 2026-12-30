@@ -22,12 +22,18 @@ const PRESS_ID_RE = /^[A-Za-z0-9:_-]{1,64}$/;
 const isHole = (n) => Number.isInteger(n) && n >= 1 && n <= 18;
 const posted = (v) => (typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= MAX_STROKES ? v : null);
 const joinedMidRound = (p) => Number.isInteger(p.joinedHole) && p.joinedHole >= 1;
+const hasLeftAfterHole = (p) => Number.isInteger(p.leftAfterHole) && p.leftAfterHole >= 1 && p.leftAfterHole <= 18;
 const playRank = (hole, startHole) => (hole >= startHole ? hole - startHole : hole + 100);
 
+function inWager(player) {
+  return (player.optedIn && player.confirmed) || hasLeftAfterHole(player);
+}
+
 function playsHole(player, hole, startHole) {
-  // joinersPlaySideGames() is true in the app: mid-round joiners play the holes from their join.
-  if (!player.optedIn || !player.confirmed) return false;
+  // joinersPlaySideGames() is true in the app: mid-round joiners play from their join through their leave point.
+  if (!inWager(player)) return false;
   if (joinedMidRound(player) && playRank(hole, startHole) < playRank(player.joinedHole, startHole)) return false;
+  if (hasLeftAfterHole(player) && playRank(hole, startHole) > playRank(player.leftAfterHole, startHole)) return false;
   return true;
 }
 
@@ -198,9 +204,13 @@ export function evaluateManualPress({ config, players: sidePlayers, format, scor
       const row = sidePlayers.find((p) => p.playerId === r.playerId);
       const optedIn = row ? row.optedIn : false;
       const confirmed = optedIn && row != null && row.confirmedVersion != null && row.confirmedVersion === sidePlayers.configVersion;
-      return { playerId: r.playerId, teamNo: r.teamNo, joinedHole: r.joinedHole ?? null, handicap: r.handicap ?? null, optedIn, confirmed };
+      const leftAfterHole = row && row.leftAfterHole != null ? row.leftAfterHole : null;
+      return { playerId: r.playerId, teamNo: r.teamNo, joinedHole: r.joinedHole ?? null, leftAfterHole, handicap: r.handicap ?? null, optedIn, confirmed };
     })
-    .filter((p) => p.optedIn && p.confirmed);
+    .filter((p) => inWager(p));
+
+  const caller = players.find((p) => p.playerId === callerId);
+  if (caller && hasLeftAfterHole(caller)) return { ok: false, reason: "not_authorized" };
 
   const baseSides = sidesFor(config.whosPlaying, players);
   const field = baseSides
@@ -268,14 +278,22 @@ export function evaluateManualPress({ config, players: sidePlayers, format, scor
   }
   if (at.autoFired) return { ok: false, reason: "press_cap" };
 
-  const top = Math.max(0, ...Object.values(at.wins));
-  const downSides = field.filter((side) => top - (at.wins[sideLabel(side)] ?? 0) >= 1);
+  // Only sides that still have an active member on the remaining holes can press or lead.
+  const activeField = field.filter((side) =>
+    side.memberIds.some((id) => {
+      const p = players.find((c) => c.playerId === id);
+      return p != null && !hasLeftAfterHole(p);
+    }),
+  );
+  if (activeField.length < 2) return { ok: false, reason: "nobody_down" };
+  const top = Math.max(0, ...activeField.map((side) => at.wins[sideLabel(side)] ?? 0));
+  const downSides = activeField.filter((side) => top - (at.wins[sideLabel(side)] ?? 0) >= 1);
   if (downSides.length === 0) return { ok: false, reason: "nobody_down" };
   const isOrganizer = callerId === sidePlayers.organizerId;
   const isDownPlayer = downSides.some((side) => side.memberIds.includes(callerId));
   if (!isOrganizer && !isDownPlayer) return { ok: false, reason: "not_authorized" };
 
-  const leaders = field.filter((side) => (at.wins[sideLabel(side)] ?? 0) === top && top > 0);
+  const leaders = activeField.filter((side) => (at.wins[sideLabel(side)] ?? 0) === top && top > 0);
   return {
     ok: true,
     press: {

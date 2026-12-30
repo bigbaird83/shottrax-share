@@ -545,13 +545,163 @@ describe("shared game side games wager store (SG-2)", () => {
       expect((await postConfig(g, g.host, cfg(g))).status).toBe(200);
     });
 
-    it("opt-in stays last write wins after hole 1 (the app enforces who may join late)", async () => {
+    it("original players and the organizer cannot opt in or leave after hole 1", async () => {
       const g = await threeAndGuest();
       await withConfig(g);
+      await postMe(g, g.host, { optedIn: true, confirmVersion: 1, clientWriteId: nextId() });
+      await postMe(g, g.a, { optedIn: true, confirmVersion: 1, clientWriteId: nextId() });
       await score(g, g.host, g.host.ownerId);
-      const res = await postMe(g, g.b, { optedIn: true, clientWriteId: nextId() });
-      expect(res.status).toBe(200);
-      expect(res.json.players[0]).toMatchObject({ playerId: g.b.ownerId, optedIn: true, confirmedVersion: null });
+
+      // Original player cannot opt in or out after hole 1.
+      expect((await postMe(g, g.b, { optedIn: true, clientWriteId: nextId() })).status).toBe(409);
+      expect((await postMe(g, g.a, { optedIn: false, clientWriteId: nextId() })).status).toBe(409);
+      expect((await postMe(g, g.a, { optedIn: false, leftAfterHole: 1, clientWriteId: nextId() })).status).toBe(409);
+      // Organizer cannot leave after hole 1.
+      expect((await postMe(g, g.host, { optedIn: false, clientWriteId: nextId() })).status).toBe(409);
+    });
+
+    it("mid-round joiner can opt in with confirmVersion before their own score, and leave with leftAfterHole at any point", async () => {
+      const g = await threeAndGuest("g_joiner");
+      const rosterConfig = {
+        ...CONFIG,
+        roster: [
+          { playerId: g.host.ownerId, teamNo: 1, joinedHole: null },
+          { playerId: g.a.ownerId, teamNo: 2, joinedHole: null },
+          { playerId: g.b.ownerId, teamNo: 3, joinedHole: 4 },
+          { playerId: g.guestId, teamNo: 4, joinedHole: 4 },
+        ],
+      };
+      expect((await postConfig(g, g.host, cfg(g, { config: rosterConfig }))).status).toBe(200);
+      await postMe(g, g.host, { optedIn: true, confirmVersion: 1, clientWriteId: nextId() });
+      await postMe(g, g.a, { optedIn: true, confirmVersion: 1, clientWriteId: nextId() });
+      // Hole 1 is scored by host.
+      expect((await score(g, g.host, g.host.ownerId, { hole: 1, strokes: 4 })).status).toBe(200);
+
+      // Mid-round joiner opts in and confirms version 1 after hole 1 (fixes confirmVersion bug).
+      const optIn = await postMe(g, g.b, { optedIn: true, confirmVersion: 1, clientWriteId: nextId() });
+      expect(optIn.status).toBe(200);
+      const bRow = optIn.json.players.find((p) => p.playerId === g.b.ownerId);
+      expect(bRow).toMatchObject({ playerId: g.b.ownerId, optedIn: true, confirmedVersion: 1 });
+      expect(bRow.leftAfterHole).toBeUndefined();
+
+      // Joiner can back out before scoring (0 finished holes -> leftAfterHole null/omitted) and opt back in.
+      const backOut = await postMe(g, g.b, { optedIn: false, leftAfterHole: null, clientWriteId: nextId() });
+      expect(backOut.status).toBe(200);
+      expect(backOut.json.players.find((p) => p.playerId === g.b.ownerId)).toMatchObject({ optedIn: false, confirmedVersion: null });
+      expect(backOut.json.players.find((p) => p.playerId === g.b.ownerId).leftAfterHole).toBeUndefined();
+      expect((await postMe(g, g.b, { optedIn: true, confirmVersion: 1, clientWriteId: nextId() })).status).toBe(200);
+
+      // Joiner scores holes 4, 5, 6 and then leaves after hole 6.
+      for (const h of [4, 5, 6]) {
+        expect((await score(g, g.b, g.b.ownerId, { hole: h, strokes: 4 })).status).toBe(200);
+      }
+      const leave = await postMe(g, g.b, { optedIn: false, leftAfterHole: 6, clientWriteId: nextId() });
+      expect(leave.status).toBe(200);
+      expect(leave.json.players.find((p) => p.playerId === g.b.ownerId)).toMatchObject({
+        playerId: g.b.ownerId,
+        optedIn: false,
+        confirmedVersion: null,
+        leftAfterHole: 6,
+      });
+
+      // Other players read the synced leave point.
+      const seen = await getSide(g, g.a);
+      expect(seen.status).toBe(200);
+      expect(seen.json.players.find((p) => p.playerId === g.b.ownerId)).toMatchObject({
+        optedIn: false,
+        confirmedVersion: null,
+        leftAfterHole: 6,
+      });
+
+      // Rejoining after leaving with a leave point is refused.
+      const rejoin = await postMe(g, g.b, { optedIn: true, confirmVersion: 1, clientWriteId: nextId() });
+      expect(rejoin.status).toBe(409);
+      expect(rejoin.json).toEqual({ error: "locked_after_hole_1" });
+
+      // Organizer can opt a late guest in and leave with leftAfterHole for the guest.
+      expect((await postMe(g, g.host, { playerId: g.guestId, optedIn: true, confirmVersion: 1, clientWriteId: nextId() })).status).toBe(200);
+      expect((await score(g, g.host, g.guestId, { hole: 4, strokes: 5 })).status).toBe(200);
+      const guestLeave = await postMe(g, g.host, { playerId: g.guestId, optedIn: false, leftAfterHole: 4, clientWriteId: nextId() });
+      expect(guestLeave.status).toBe(200);
+      expect(guestLeave.json.players.find((p) => p.playerId === g.guestId)).toMatchObject({
+        optedIn: false,
+        confirmedVersion: null,
+        leftAfterHole: 4,
+      });
+    });
+
+    it("mid-round joiner cannot opt in after scoring their own hole, and Wolf stays locked after hole 1", async () => {
+      const g = await threeAndGuest("g_scored");
+      const rosterConfig = {
+        ...CONFIG,
+        roster: [
+          { playerId: g.host.ownerId, teamNo: 1, joinedHole: null },
+          { playerId: g.a.ownerId, teamNo: 2, joinedHole: null },
+          { playerId: g.b.ownerId, teamNo: 3, joinedHole: 4 },
+        ],
+      };
+      expect((await postConfig(g, g.host, cfg(g, { config: rosterConfig }))).status).toBe(200);
+      expect((await score(g, g.host, g.host.ownerId, { hole: 1, strokes: 4 })).status).toBe(200);
+      expect((await score(g, g.b, g.b.ownerId, { hole: 4, strokes: 5 })).status).toBe(200);
+      const late = await postMe(g, g.b, { optedIn: true, confirmVersion: 1, clientWriteId: nextId() });
+      expect(late.status).toBe(409);
+      expect(late.json).toEqual({ error: "locked_after_hole_1" });
+
+      // Wolf game stays locked after hole 1 even for a player with joinedHole.
+      const host = await player(10);
+      const p2 = await player(11);
+      const p3 = await player(12);
+      const p4 = await player(13);
+      for (const other of [p2, p3, p4]) befriend(host, other);
+      const wolfRes = await call("/v1/shared-games", {
+        friend: host.friend,
+        body: {
+          gameId: "g_wolf",
+          format: "wolf",
+          scoring: "gross",
+          players: [
+            { playerId: host.ownerId, installId: "ih", guest: false, team: null },
+            { playerId: p2.ownerId, installId: "i2", guest: false, team: null },
+            { playerId: p3.ownerId, installId: "i3", guest: false, team: null },
+            { playerId: p4.ownerId, installId: "i4", guest: false, team: null },
+          ],
+        },
+      });
+      expect(wolfRes.status).toBe(200);
+      const wg = { host, gameId: "g_wolf" };
+      const wolfConfig = {
+        ...CONFIG,
+        unit: "points",
+        roster: [
+          { playerId: host.ownerId, teamNo: 1, joinedHole: null },
+          { playerId: p2.ownerId, teamNo: 2, joinedHole: null },
+          { playerId: p3.ownerId, teamNo: 3, joinedHole: null },
+          { playerId: p4.ownerId, teamNo: 4, joinedHole: 4 },
+        ],
+      };
+      expect((await postConfig(wg, host, cfg(wg, { config: wolfConfig }))).status).toBe(200);
+      await postMe(wg, p4, { optedIn: true, confirmVersion: 1, clientWriteId: nextId() });
+      expect((await score(wg, host, host.ownerId, { hole: 1, strokes: 4 })).status).toBe(200);
+      const wolfLeave = await postMe(wg, p4, { optedIn: false, leftAfterHole: 4, clientWriteId: nextId() });
+      expect(wolfLeave.status).toBe(409);
+      expect(wolfLeave.json).toEqual({ error: "locked_after_hole_1" });
+    });
+
+    it("refuses invalid leftAfterHole payloads with 400 invalid_body", async () => {
+      const g = await threeAndGuest("g_badleft");
+      await withConfig(g);
+      for (const body of [
+        { optedIn: false, leftAfterHole: 0, clientWriteId: nextId() },
+        { optedIn: false, leftAfterHole: 19, clientWriteId: nextId() },
+        { optedIn: false, leftAfterHole: 2.5, clientWriteId: nextId() },
+        { optedIn: false, leftAfterHole: "6", clientWriteId: nextId() },
+        { optedIn: true, leftAfterHole: 6, clientWriteId: nextId() },
+        { optedIn: false, confirmVersion: 1, leftAfterHole: 6, clientWriteId: nextId() },
+      ]) {
+        const res = await postMe(g, g.b, body);
+        expect(res.status, JSON.stringify(body)).toBe(400);
+        expect(res.json).toEqual({ error: "invalid_body" });
+      }
     });
   });
 
