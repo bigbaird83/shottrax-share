@@ -25,15 +25,36 @@ const joinedMidRound = (p) => Number.isInteger(p.joinedHole) && p.joinedHole >= 
 const hasLeftAfterHole = (p) => Number.isInteger(p.leftAfterHole) && p.leftAfterHole >= 1 && p.leftAfterHole <= 18;
 const playRank = (hole, startHole) => (hole >= startHole ? hole - startHole : hole + 100);
 
+function spansOf(player) {
+  if (Array.isArray(player.playSpans) && player.playSpans.length > 0) return player.playSpans;
+  if (!player.optedIn && hasLeftAfterHole(player)) return [{ fromHole: player.joinedHole ?? 1, throughHole: player.leftAfterHole }];
+  return null;
+}
+
+function spanCovers(span, hole, startHole) {
+  const rank = playRank(hole, startHole);
+  if (rank < playRank(span.fromHole, startHole)) return false;
+  if (span.throughHole != null && rank > playRank(span.throughHole, startHole)) return false;
+  return true;
+}
+
+function currentlyOut(player) {
+  if (player.optedIn) return false;
+  if (hasLeftAfterHole(player)) return true;
+  const spans = player.playSpans;
+  return Array.isArray(spans) && spans.length > 0 && spans[spans.length - 1].throughHole != null;
+}
+
 function inWager(player) {
-  return (player.optedIn && player.confirmed) || hasLeftAfterHole(player);
+  return (player.optedIn && player.confirmed) || hasLeftAfterHole(player) || currentlyOut(player);
 }
 
 function playsHole(player, hole, startHole) {
   // joinersPlaySideGames() is true in the app: mid-round joiners play from their join through their leave point.
   if (!inWager(player)) return false;
   if (joinedMidRound(player) && playRank(hole, startHole) < playRank(player.joinedHole, startHole)) return false;
-  if (hasLeftAfterHole(player) && playRank(hole, startHole) > playRank(player.leftAfterHole, startHole)) return false;
+  const spans = spansOf(player);
+  if (spans && !spans.some((span) => spanCovers(span, hole, startHole))) return false;
   return true;
 }
 
@@ -205,12 +226,13 @@ export function evaluateManualPress({ config, players: sidePlayers, format, scor
       const optedIn = row ? row.optedIn : false;
       const confirmed = optedIn && row != null && row.confirmedVersion != null && row.confirmedVersion === sidePlayers.configVersion;
       const leftAfterHole = row && row.leftAfterHole != null ? row.leftAfterHole : null;
-      return { playerId: r.playerId, teamNo: r.teamNo, joinedHole: r.joinedHole ?? null, leftAfterHole, handicap: r.handicap ?? null, optedIn, confirmed };
+      const playSpans = row && Array.isArray(row.playSpans) ? row.playSpans : null;
+      return { playerId: r.playerId, teamNo: r.teamNo, joinedHole: r.joinedHole ?? null, leftAfterHole, playSpans, handicap: r.handicap ?? null, optedIn, confirmed };
     })
     .filter((p) => inWager(p));
 
   const caller = players.find((p) => p.playerId === callerId);
-  if (caller && hasLeftAfterHole(caller)) return { ok: false, reason: "not_authorized" };
+  if (caller && currentlyOut(caller)) return { ok: false, reason: "not_authorized" };
 
   const baseSides = sidesFor(config.whosPlaying, players);
   const field = baseSides
@@ -282,7 +304,7 @@ export function evaluateManualPress({ config, players: sidePlayers, format, scor
   const activeField = field.filter((side) =>
     side.memberIds.some((id) => {
       const p = players.find((c) => c.playerId === id);
-      return p != null && !hasLeftAfterHole(p);
+      return p != null && !currentlyOut(p);
     }),
   );
   if (activeField.length < 2) return { ok: false, reason: "nobody_down" };

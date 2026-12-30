@@ -613,10 +613,50 @@ describe("shared game side games wager store (SG-2)", () => {
         leftAfterHole: 6,
       });
 
-      // Rejoining after leaving with a leave point is refused.
-      const rejoin = await postMe(g, g.b, { optedIn: true, confirmVersion: 1, clientWriteId: nextId() });
-      expect(rejoin.status).toBe(409);
-      expect(rejoin.json).toEqual({ error: "locked_after_hole_1" });
+      // Rejoining after leaving with a leave point is allowed (Brian, Dec 30, 2026, 1:18 PM CT).
+      const rejoin = await postMe(g, g.b, {
+        optedIn: true,
+        playSpans: [
+          { fromHole: 4, throughHole: 6 },
+          { fromHole: 9, throughHole: null },
+        ],
+        clientWriteId: nextId(),
+      });
+      expect(rejoin.status).toBe(200);
+      const back = rejoin.json.players.find((p) => p.playerId === g.b.ownerId);
+      expect(back).toMatchObject({ optedIn: true, confirmedVersion: 1 });
+      expect(back.leftAfterHole).toBeUndefined();
+      expect(back.playSpans).toEqual([
+        { fromHole: 4, throughHole: 6 },
+        { fromHole: 9, throughHole: null },
+      ]);
+
+      // Leave again after hole 11, then rejoin again: spans keep every cycle.
+      const leaveAgain = await postMe(g, g.b, {
+        optedIn: false,
+        leftAfterHole: 11,
+        playSpans: [
+          { fromHole: 4, throughHole: 6 },
+          { fromHole: 9, throughHole: 11 },
+        ],
+        clientWriteId: nextId(),
+      });
+      expect(leaveAgain.status).toBe(200);
+      expect(leaveAgain.json.players.find((p) => p.playerId === g.b.ownerId)).toMatchObject({ optedIn: false, leftAfterHole: 11 });
+      const rejoinAgain = await postMe(g, g.b, {
+        optedIn: true,
+        playSpans: [
+          { fromHole: 4, throughHole: 6 },
+          { fromHole: 9, throughHole: 11 },
+          { fromHole: 14, throughHole: null },
+        ],
+        clientWriteId: nextId(),
+      });
+      expect(rejoinAgain.status).toBe(200);
+      expect(rejoinAgain.json.players.find((p) => p.playerId === g.b.ownerId).playSpans).toHaveLength(3);
+
+      // Malformed spans are refused.
+      expect((await postMe(g, g.b, { optedIn: false, playSpans: [{ fromHole: 0, throughHole: 2 }], clientWriteId: nextId() })).status).toBe(400);
 
       // Organizer can opt a late guest in and leave with leftAfterHole for the guest.
       expect((await postMe(g, g.host, { playerId: g.guestId, optedIn: true, confirmVersion: 1, clientWriteId: nextId() })).status).toBe(200);
