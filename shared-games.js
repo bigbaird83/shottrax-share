@@ -210,6 +210,8 @@ const GAME_SCHEMA = [
     player_id TEXT PRIMARY KEY,
     opted_in INTEGER NOT NULL,
     confirmed_version INTEGER,
+    left_after_hole INTEGER,
+    play_spans TEXT,
     updated_at INTEGER NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS side_game_write (
@@ -920,16 +922,55 @@ export function normalizeSideConfig(body) {
   return { write: { config, baseVersion: body.baseVersion, clientWriteId: body.clientWriteId } };
 }
 
+/** Participation spans: [{ fromHole, throughHole|null }], at most 18, holes 1..18. */
+function readSpans(raw) {
+  if (typeof raw !== "string" || raw.length === 0) return null;
+  try {
+    return parsePlaySpans(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+export function parsePlaySpans(raw) {
+  if (!Array.isArray(raw) || raw.length > 18) return null;
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const keys = Object.keys(item);
+    if (keys.some((k) => k !== "fromHole" && k !== "throughHole")) return null;
+    if (!Number.isInteger(item.fromHole) || item.fromHole < 1 || item.fromHole > HOLE_MAX) return null;
+    if (item.throughHole !== null && (!Number.isInteger(item.throughHole) || item.throughHole < 1 || item.throughHole > HOLE_MAX)) return null;
+    out.push({ fromHole: item.fromHole, throughHole: item.throughHole });
+  }
+  return out;
+}
+
 export function normalizeSideMe(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return { error: "invalid_body" };
-  if (unknownFields(body, ["optedIn", "confirmVersion", "playerId", "clientWriteId"])) return { error: "invalid_body" };
+  if (unknownFields(body, ["optedIn", "confirmVersion", "playerId", "leftAfterHole", "playSpans", "clientWriteId"])) {
+    return { error: "invalid_body" };
+  }
   if (typeof body.clientWriteId !== "string" || !ID_RE.test(body.clientWriteId)) return { error: "invalid_body" };
   const hasOpt = body.optedIn !== undefined;
   const hasConfirm = body.confirmVersion !== undefined;
+  const hasLeft = body.leftAfterHole !== undefined;
   if (!hasOpt && !hasConfirm) return { error: "invalid_body" };
   if (hasOpt && typeof body.optedIn !== "boolean") return { error: "invalid_body" };
   if (hasConfirm && !(Number.isInteger(body.confirmVersion) && body.confirmVersion >= 1 && body.confirmVersion <= SIDE_VERSION_MAX)) {
     return { error: "invalid_body" };
+  }
+  if (hasLeft && body.leftAfterHole !== null && !(Number.isInteger(body.leftAfterHole) && body.leftAfterHole >= 1 && body.leftAfterHole <= HOLE_MAX)) {
+    return { error: "invalid_body" };
+  }
+  // A non-null leave point only accompanies an opt-out (never an opt-in or confirm).
+  if (hasLeft && body.leftAfterHole !== null && (body.optedIn !== false || hasConfirm)) {
+    return { error: "invalid_body" };
+  }
+  let playSpans;
+  if (body.playSpans !== undefined) {
+    playSpans = parsePlaySpans(body.playSpans);
+    if (!playSpans) return { error: "invalid_body" };
   }
   if (body.playerId !== undefined && (typeof body.playerId !== "string" || !ID_RE.test(body.playerId))) {
     return { error: "invalid_body" };
@@ -938,6 +979,8 @@ export function normalizeSideMe(body) {
     write: {
       optedIn: hasOpt ? body.optedIn : null,
       confirmVersion: hasConfirm ? body.confirmVersion : null,
+      leftAfterHole: hasLeft ? body.leftAfterHole : undefined,
+      playSpans,
       playerId: body.playerId ?? null,
       clientWriteId: body.clientWriteId,
     },
@@ -1838,6 +1881,21 @@ export class SharedGame {
   #ensure() {
     for (const statement of GAME_SCHEMA) this.ctx.storage.sql.exec(statement);
     this.#ensureCourseColumns();
+    this.#ensureSideGameColumns();
+  }
+
+  /** Existing games were created without left_after_hole on side_game_player; add it once, nullable. */
+  #ensureSideGameColumns() {
+    try {
+      this.#run("ALTER TABLE side_game_player ADD COLUMN left_after_hole INTEGER");
+    } catch {
+      // Already present: new games get the column from GAME_SCHEMA.
+    }
+    try {
+      this.#run("ALTER TABLE side_game_player ADD COLUMN play_spans TEXT");
+    } catch {
+      // Already present.
+    }
   }
 
   /** Existing games were created without course columns; add them once, nullable. */
@@ -1994,13 +2052,19 @@ export class SharedGame {
       return null;
     }
     const players = this.#sql(
-      "SELECT player_id, opted_in, confirmed_version, updated_at FROM side_game_player ORDER BY player_id",
-    ).map((player) => ({
-      playerId: player.player_id,
-      optedIn: Number(player.opted_in) === 1,
-      confirmedVersion: player.confirmed_version == null ? null : Number(player.confirmed_version),
-      updatedAt: Number(player.updated_at),
-    }));
+      "SELECT player_id, opted_in, confirmed_version, left_after_hole, play_spans, updated_at FROM side_game_player ORDER BY player_id",
+    ).map((player) => {
+      const leftAfterHole = player.left_after_hole == null ? null : Number(player.left_after_hole);
+      const playSpans = readSpans(player.play_spans);
+      return {
+        playerId: player.player_id,
+        optedIn: Number(player.opted_in) === 1,
+        confirmedVersion: player.confirmed_version == null ? null : Number(player.confirmed_version),
+        ...(leftAfterHole != null ? { leftAfterHole } : {}),
+        ...(playSpans && playSpans.length > 0 ? { playSpans } : {}),
+        updatedAt: Number(player.updated_at),
+      };
+    });
     return { configVersion: Number(config[0].version), config: parsed, organizerId: row.organizer_id, players };
   }
 
@@ -2088,10 +2152,12 @@ export class SharedGame {
     if (this.#sideSeen(callerId, clientWriteId)) return { ok: true, side: this.#sideBody(row) };
     if (presses.some((press) => press.segment === segment)) return { ok: false, error: "press_cap" };
     const version = Number(stored[0].version);
-    const sidePlayers = this.#sql("SELECT player_id, opted_in, confirmed_version FROM side_game_player").map((player) => ({
+    const sidePlayers = this.#sql("SELECT player_id, opted_in, confirmed_version, left_after_hole, play_spans FROM side_game_player").map((player) => ({
       playerId: player.player_id,
       optedIn: Number(player.opted_in) === 1,
       confirmedVersion: player.confirmed_version == null ? null : Number(player.confirmed_version),
+      leftAfterHole: player.left_after_hole == null ? null : Number(player.left_after_hole),
+      playSpans: readSpans(player.play_spans),
     }));
     sidePlayers.configVersion = version;
     sidePlayers.organizerId = row.organizer_id;
@@ -2116,11 +2182,51 @@ export class SharedGame {
   }
 
   /**
-   * The caller's own opt-in and confirm, or the organizer's for a guest. Opt-in is last write wins and
-   * clears a confirm when it turns off. A confirm names the version it saw: another version is stale,
-   * a confirm after hole 1 is locked, and a confirm needs the player to be opted in.
+   * The mid-round join hole for targetId, from the side-game config's roster when present,
+   * falling back to the game's joined_hole table. Null means the player started from hole 1.
    */
-  #sideMe({ callerId, optedIn, confirmVersion, playerId, clientWriteId, now }) {
+  #sideJoinedHole(targetId) {
+    const stored = this.#sql("SELECT config_json FROM side_game_config WHERE id = 1");
+    if (stored.length === 1) {
+      try {
+        const config = JSON.parse(stored[0].config_json);
+        if (config && Array.isArray(config.roster)) {
+          const entry = config.roster.find((p) => p && p.playerId === targetId);
+          if (entry) {
+            const h = entry.joinedHole;
+            return Number.isInteger(h) && h >= 1 && h <= HOLE_MAX ? h : null;
+          }
+        }
+      } catch {
+        // Fall through to joined_hole table.
+      }
+    }
+    const rows = this.#sql("SELECT hole FROM joined_hole WHERE player_id = ?", targetId);
+    if (rows.length === 1 && rows[0].hole != null) {
+      const h = Number(rows[0].hole);
+      return Number.isInteger(h) && h >= 1 && h <= HOLE_MAX ? h : null;
+    }
+    return null;
+  }
+
+  /** True when targetId already has at least one standing score posted on the shared card. */
+  #playerHasScore(targetId) {
+    return this.#scores().some((cell) => cell.playerId === targetId && cell.strokes != null);
+  }
+
+  /**
+   * The caller's own opt-in, leave point, and confirm, or the organizer's for a guest.
+   * Before hole 1 is scored: opt-in is last write wins, opting out clears confirm, confirm names the
+   * current config version.
+   * After hole 1 is scored:
+   * - Wolf, the organizer, and original players (no joinedHole) are locked (409 locked_after_hole_1).
+   * - A mid-round joiner (non-organizer with joinedHole 1..18) may opt in and confirm the current
+   *   version until their own first score (and not if they already left with a leave point or were
+   *   already unconfirmed at hole 1).
+   * - A mid-round joiner may leave at any point (optedIn: false, optional leftAfterHole 1..18).
+   *   Once they leave with leftAfterHole set, their finished holes stand and rejoining is refused.
+   */
+  #sideMe({ callerId, optedIn, confirmVersion, leftAfterHole, playSpans, playerId, clientWriteId, now }) {
     const row = this.#gameRow();
     if (!row) return { ok: false, error: "not_found" };
     if (!this.#isPlayer(callerId)) return { ok: false, error: "forbidden" };
@@ -2135,26 +2241,78 @@ export class SharedGame {
     }
     const current = this.#sideCurrentVersion();
     if (current === 0) return { ok: false, error: "no_side_games" };
-    if (confirmVersion != null && this.#hole1Scored()) return { ok: false, error: "locked_after_hole_1" };
-    if (confirmVersion != null && confirmVersion !== current) {
-      return { ok: false, error: "stale_version", configVersion: current };
-    }
-    const stored = this.#sql("SELECT opted_in, confirmed_version FROM side_game_player WHERE player_id = ?", targetId);
+    const stored = this.#sql(
+      "SELECT opted_in, confirmed_version, left_after_hole, play_spans FROM side_game_player WHERE player_id = ?",
+      targetId,
+    );
     let opted = stored.length === 1 ? Number(stored[0].opted_in) === 1 : false;
     let confirmed = stored.length === 1 && stored[0].confirmed_version != null ? Number(stored[0].confirmed_version) : null;
+    let leftHole = stored.length === 1 && stored[0].left_after_hole != null ? Number(stored[0].left_after_hole) : null;
+    let spans = stored.length === 1 ? readSpans(stored[0].play_spans) : null;
+    const wasOut = !opted && (leftHole != null || (spans != null && spans.length > 0 && spans[spans.length - 1].throughHole != null));
+
+    const hole1 = this.#hole1Scored();
+    const rejoin = hole1 && optedIn === true && wasOut;
+    if (hole1) {
+      const isMidRoundJoiner = targetId !== row.organizer_id && this.#sideJoinedHole(targetId) != null;
+      if (row.format === "wolf" || !isMidRoundJoiner) {
+        return { ok: false, error: "locked_after_hole_1" };
+      }
+      // A joiner who left after scoring may rejoin (Brian, Dec 30, 2026, 1:18 PM CT).
+      // A confirm on its own is still refused while they are out.
+      if (wasOut && !rejoin && optedIn !== false) {
+        return { ok: false, error: "locked_after_hole_1" };
+      }
+      if (!rejoin && (optedIn === true || confirmVersion != null)) {
+        // Unconfirmed from before hole 1, or already posted a score of their own: cannot opt in / confirm.
+        if ((opted && confirmed == null) || this.#playerHasScore(targetId)) {
+          return { ok: false, error: "locked_after_hole_1" };
+        }
+      }
+    }
+
+    if (confirmVersion != null && !rejoin && confirmVersion !== current) {
+      return { ok: false, error: "stale_version", configVersion: current };
+    }
     if (optedIn != null) {
       opted = optedIn;
-      if (!opted) confirmed = null;
+      if (!opted) {
+        confirmed = null;
+        leftHole = hole1 && leftAfterHole !== undefined ? leftAfterHole : null;
+        if (playSpans !== undefined) spans = playSpans;
+        else if (leftHole != null) {
+          const joined = this.#sideJoinedHole(targetId) ?? 1;
+          const prior = spans && spans.length > 0 ? spans.map((span) => ({ ...span })) : [];
+          const openIndex = prior.findIndex((span) => span.throughHole == null);
+          if (openIndex >= 0) prior[openIndex] = { ...prior[openIndex], throughHole: leftHole };
+          else if (prior.length === 0) prior.push({ fromHole: joined, throughHole: leftHole });
+          spans = prior;
+        }
+      } else if (rejoin) {
+        // A rejoin after finished holes must carry the new open span. Without it the
+        // stored spans would stay closed and later holes would not count.
+        if (playSpans === undefined || playSpans.length < 2 || playSpans[playSpans.length - 1].throughHole != null) {
+          return { ok: false, error: "invalid_body" };
+        }
+        leftHole = null;
+        confirmed = current;
+        spans = playSpans;
+      } else {
+        leftHole = null;
+        if (playSpans !== undefined) spans = playSpans;
+      }
     }
-    if (confirmVersion != null) {
+    if (confirmVersion != null && !rejoin) {
       if (!opted) return { ok: false, error: "not_opted_in" };
       confirmed = confirmVersion;
     }
     this.#run(
-      `INSERT OR REPLACE INTO side_game_player (player_id, opted_in, confirmed_version, updated_at) VALUES (?, ?, ?, ?)`,
+      `INSERT OR REPLACE INTO side_game_player (player_id, opted_in, confirmed_version, left_after_hole, play_spans, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
       targetId,
       opted ? 1 : 0,
       confirmed,
+      leftHole,
+      spans && spans.length > 0 ? JSON.stringify(spans) : null,
       now,
     );
     this.#sideRemember(callerId, clientWriteId);

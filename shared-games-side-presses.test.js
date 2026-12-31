@@ -418,3 +418,34 @@ describe("evaluateManualPress teams", () => {
     expect(evaluateManualPress({ ...base, callerId: "p3" })).toEqual({ ok: false, reason: "not_authorized" });
   });
 });
+
+describe("evaluateManualPress with mid-round joiner leave point", () => {
+  it("refuses a departed joiner calling a press and lets a remaining down player press", () => {
+    const config = {
+      whosPlaying: "perPlayer",
+      bets: [{ pays: "per9", amountMinor: 500 }],
+      pressMode: "manual",
+      roster: [
+        { playerId: "p1", teamNo: 1, joinedHole: null },
+        { playerId: "p2", teamNo: 2, joinedHole: null },
+        { playerId: "p3", teamNo: 3, joinedHole: 2 },
+      ],
+    };
+    const players = [
+      { playerId: "p1", optedIn: true, confirmedVersion: 1, leftAfterHole: null },
+      { playerId: "p2", optedIn: true, confirmedVersion: 1, leftAfterHole: null },
+      { playerId: "p3", optedIn: false, confirmedVersion: null, leftAfterHole: 2 },
+    ];
+    players.configVersion = 1;
+    players.organizerId = "p1";
+    const scores = [
+      { hole: 1, scores: { p1: 3, p2: 5 } },
+      { hole: 2, scores: { p1: 4, p2: 5, p3: 3 } },
+      { hole: 3, scores: { p1: 4, p2: 5 } },
+    ];
+    const departed = evaluateManualPress({ config, players, format: "strokePlay", scores, callerId: "p3", segment: "front", startHole: 4, holeCount: 9, roundStartHole: 1, strokeIndexes: null });
+    expect(departed).toEqual({ ok: false, reason: "not_authorized" });
+    const down = evaluateManualPress({ config, players, format: "strokePlay", scores, callerId: "p2", segment: "front", startHole: 4, holeCount: 9, roundStartHole: 1, strokeIndexes: null });
+    expect(down.ok).toBe(true);
+  });
+});
